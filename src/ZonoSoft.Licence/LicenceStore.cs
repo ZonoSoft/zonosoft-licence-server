@@ -67,6 +67,8 @@ public sealed class LicenceStore
         AddColumn(c, "licences", "product", "TEXT NOT NULL DEFAULT 'zonosoft-hr'");
         // v8: Shifenza was renamed ZonoSoft HR (v0.39.0): its licences carry the new id
         Exec(c, "UPDATE licences SET product = 'zonosoft-hr' WHERE product = 'shifenza';");
+        // v9: a portal account's licences are looked up by account
+        Exec(c, "CREATE INDEX IF NOT EXISTS ix_licences_account ON licences(account_id);");
 
         // v6: cancelled licences can be deleted for good. Only the licence id and its key's hash are kept, so the key
         // can never work or be issued again; nothing about the business is kept.
@@ -446,7 +448,14 @@ public sealed class LicenceStore
         cmd.Transaction = tx;
         if (existingId is { } id)
         {
-            cmd.CommandText = "UPDATE activations SET last_seen = $t, business_name = $b, device_name = $d, platform = $p, app_version = $v WHERE id = $id;";
+            // A refresh sends no device type: keep what the activation recorded
+            cmd.CommandText = """
+                UPDATE activations SET last_seen = $t, business_name = $b,
+                    device_name = CASE WHEN $p = '' THEN device_name ELSE $d END,
+                    platform = CASE WHEN $p = '' THEN platform ELSE $p END,
+                    app_version = CASE WHEN $v = '' THEN app_version ELSE $v END
+                WHERE id = $id;
+                """;
             cmd.Parameters.AddWithValue("$id", id);
         }
         else

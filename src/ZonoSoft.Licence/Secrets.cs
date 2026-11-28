@@ -61,10 +61,21 @@ public sealed class Secrets
 
     private const int Iterations = 210_000;
 
+    // Password hashing is deliberately slow. Only this many run at once, so a flood of logins or sign-ups leaves a CPU
+    // free for licence checks instead of using all of them.
+    private static readonly SemaphoreSlim Hashing = new(Math.Max(1, Environment.ProcessorCount - 1));
+
+    private static byte[] Derive(string password, byte[] salt, int iterations, int length)
+    {
+        Hashing.Wait();
+        try { return Rfc2898DeriveBytes.Pbkdf2(password, salt, iterations, HashAlgorithmName.SHA256, length); }
+        finally { Hashing.Release(); }
+    }
+
     public static string HashPassword(string password)
     {
         var salt = RandomNumberGenerator.GetBytes(16);
-        var hash = Rfc2898DeriveBytes.Pbkdf2(password, salt, Iterations, HashAlgorithmName.SHA256, 32);
+        var hash = Derive(password, salt, Iterations, 32);
         return $"pbkdf2-sha256${Iterations}${Convert.ToBase64String(salt)}${Convert.ToBase64String(hash)}";
     }
 
@@ -74,11 +85,11 @@ public sealed class Secrets
         if (parts.Length != 4 || parts[0] != "pbkdf2-sha256" || !int.TryParse(parts[1], out var iterations)) return false;
         var salt = Convert.FromBase64String(parts[2]);
         var expected = Convert.FromBase64String(parts[3]);
-        var hash = Rfc2898DeriveBytes.Pbkdf2(password, salt, iterations, HashAlgorithmName.SHA256, expected.Length);
+        var hash = Derive(password, salt, iterations, expected.Length);
         return CryptographicOperations.FixedTimeEquals(hash, expected);
     }
 
     /// <summary>A password-check that takes as long as a real one, for unknown usernames.</summary>
     public static void SpendPasswordTime(string password) =>
-        Rfc2898DeriveBytes.Pbkdf2(password, new byte[16], Iterations, HashAlgorithmName.SHA256, 32);
+        Derive(password, new byte[16], Iterations, 32);
 }

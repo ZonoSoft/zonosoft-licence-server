@@ -81,7 +81,16 @@ public sealed class CustomerService(CustomerStore customers, LicenceStore licenc
     }
 
     /// <summary>From the app: makes the customer's portal account and their licence (waiting for payment) for this business.</summary>
+    // Sign-ups are rare: one at a time, so two at the same moment can't make two accounts with one username or two
+    // licences for one business
+    private static readonly object Registering = new();
+
     public (int Status, object Body) Register(RegisterRequest r)
+    {
+        lock (Registering) return RegisterOne(r);
+    }
+
+    private (int Status, object Body) RegisterOne(RegisterRequest r)
     {
         var installId = Clip(r.InstallId, 64);
         if (installId.Length < 8) return (400, new { ok = false, error = "bad_request", message = "Missing business id." });
@@ -134,6 +143,11 @@ public sealed class CustomerService(CustomerStore customers, LicenceStore licenc
 
     /// <summary>From the website: a ZonoSoft account without a licence yet (the app's "Buy a licence" adds one to it).</summary>
     public (int Status, object Body, string? AccountId) WebRegister(WebRegisterRequest r)
+    {
+        lock (Registering) return WebRegisterOne(r);
+    }
+
+    private (int Status, object Body, string? AccountId) WebRegisterOne(WebRegisterRequest r)
     {
         var business = Clip(r.BusinessName, 80);
         var contact = Clip(r.ContactName, 80);

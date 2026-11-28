@@ -10,6 +10,11 @@ using ZonoSoft.Licence;
 // ZonoSoft licence server: activates and refreshes ZonoSoft HR licences, with an admin page for ZonoSoft.
 // Settings (environment): ZONOSOFT_DATA (folder for the database and signing key), ZONOSOFT_ADMIN_KEY_FILE, ZONOSOFT_URLS.
 var builder = WebApplication.CreateBuilder(args);
+// No request logs (they'd fill the disk and the privacy notice says requests aren't recorded): warnings and errors only,
+// plus the server's own messages
+builder.Logging.SetMinimumLevel(LogLevel.Warning);
+builder.Logging.AddFilter("ZonoSoft", LogLevel.Information);
+builder.Logging.AddFilter("Microsoft.Hosting.Lifetime", LogLevel.Information);
 var dataDir = Environment.GetEnvironmentVariable("ZONOSOFT_DATA") ?? Path.Combine(AppContext.BaseDirectory, "data");
 var adminKeyFile = Environment.GetEnvironmentVariable("ZONOSOFT_ADMIN_KEY_FILE") ?? Path.Combine(dataDir, "admin.key");
 builder.WebHost.UseUrls(Environment.GetEnvironmentVariable("ZONOSOFT_URLS") ?? "http://127.0.0.1:5080");
