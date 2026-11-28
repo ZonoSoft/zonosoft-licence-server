@@ -128,19 +128,27 @@ public sealed class LicenceStore
         }
     }
 
+    /// <summary>Records about failed or refused requests: kept only 12 months.</summary>
+    public static readonly string[] ShortLivedEvents = ["admin-denied", "stripe-bad-signature", "vault downloaded"];
+
     /// <summary>
-    /// Deletes what the privacy notice says isn't kept: activity records older than 12 months, and devices released
+    /// Deletes what isn't kept: records of refused requests older than 12 months, sales and account records (payments,
+    /// terms accepted, registrations, changes) once they're 6 years old, as UK record-keeping needs, and devices released
     /// from a licence over 2 years ago. Returns how many rows went.
     /// </summary>
     public int Prune(DateTime nowUtc)
     {
         using var c = Open();
         using var cmd = c.CreateCommand();
-        cmd.CommandText = """
-            DELETE FROM events WHERE at < $year;
+        var shortList = string.Join(", ", ShortLivedEvents.Select((_, i) => "$s" + i));
+        cmd.CommandText = $"""
+            DELETE FROM events WHERE at < $year AND what IN ({shortList});
+            DELETE FROM events WHERE at < $six;
             DELETE FROM activations WHERE released = 1 AND last_seen < $two;
             """;
+        for (var i = 0; i < ShortLivedEvents.Length; i++) cmd.Parameters.AddWithValue("$s" + i, ShortLivedEvents[i]);
         cmd.Parameters.AddWithValue("$year", nowUtc.AddMonths(-12).ToString("O", CultureInfo.InvariantCulture));
+        cmd.Parameters.AddWithValue("$six", nowUtc.AddYears(-6).ToString("O", CultureInfo.InvariantCulture));
         cmd.Parameters.AddWithValue("$two", nowUtc.AddYears(-2).ToString("O", CultureInfo.InvariantCulture));
         return cmd.ExecuteNonQuery();
     }
@@ -415,18 +423,35 @@ public sealed class LicenceStore
     public bool Activate(Licence licence, string installId, string businessName, string deviceName, string platform, string appVersion)
     {
         deviceName = DeviceLabel(platform);   // never the computer's own name (older apps still send it)
-        var current = Activations(licence.Id, includeReleased: false);
-        var existing = current.FirstOrDefault(a => a.InstallId == installId);
         using var c = Open();
+        // Counting and adding in one write transaction, so requests at the same moment can't go over the limit
+        using var tx = c.BeginTransaction(deferred: false);
+        long? existingId;
+        long count;
+        using (var q = c.CreateCommand())
+        {
+            q.Transaction = tx;
+            q.CommandText = """
+                SELECT (SELECT id FROM activations WHERE licence_id = $l AND install_id = $i AND released = 0 LIMIT 1),
+                       (SELECT COUNT(*) FROM activations WHERE licence_id = $l AND released = 0);
+                """;
+            q.Parameters.AddWithValue("$l", licence.Id);
+            q.Parameters.AddWithValue("$i", installId);
+            using var r = q.ExecuteReader();
+            r.Read();
+            existingId = r.IsDBNull(0) ? null : r.GetInt64(0);
+            count = r.GetInt64(1);
+        }
         using var cmd = c.CreateCommand();
-        if (existing is not null)
+        cmd.Transaction = tx;
+        if (existingId is { } id)
         {
             cmd.CommandText = "UPDATE activations SET last_seen = $t, business_name = $b, device_name = $d, platform = $p, app_version = $v WHERE id = $id;";
-            cmd.Parameters.AddWithValue("$id", existing.Id);
+            cmd.Parameters.AddWithValue("$id", id);
         }
         else
         {
-            if (current.Count >= licence.MaxActivations) return false;
+            if (count >= licence.MaxActivations) return false;
             cmd.CommandText = """
                 INSERT INTO activations(licence_id, install_id, business_name, device_name, platform, app_version, first_seen, last_seen, released)
                 VALUES ($l,$i,$b,$d,$p,$v,$t,$t,0);
@@ -440,6 +465,7 @@ public sealed class LicenceStore
         cmd.Parameters.AddWithValue("$p", platform);
         cmd.Parameters.AddWithValue("$v", appVersion);
         cmd.ExecuteNonQuery();
+        tx.Commit();
         return true;
     }
 
@@ -466,8 +492,27 @@ public sealed class LicenceStore
 
     // ---------- Log ----------
 
+    private static readonly object NoisyGate = new();
+    private static readonly Dictionary<string, (DateTime Last, int Skipped)> Noisy = [];
+
     public void Log(string? licenceId, string what, string detail)
     {
+        // Refused requests can come in floods: one record per kind every 10 minutes, with a count of the rest,
+        // so they can't fill the log and hide real records
+        if (ShortLivedEvents.Contains(what) && what != "vault downloaded")
+        {
+            lock (NoisyGate)
+            {
+                var now = DateTime.UtcNow;
+                if (Noisy.TryGetValue(what, out var n) && now - n.Last < TimeSpan.FromMinutes(10))
+                {
+                    Noisy[what] = (n.Last, n.Skipped + 1);
+                    return;
+                }
+                if (n.Skipped > 0) detail = (detail.Length > 0 ? detail + " · " : "") + $"{n.Skipped} more since the last record";
+                Noisy[what] = (now, 0);
+            }
+        }
         using var c = Open();
         using var cmd = c.CreateCommand();
         cmd.CommandText = "INSERT INTO events(at, licence_id, what, detail) VALUES ($a,$l,$w,$d);";

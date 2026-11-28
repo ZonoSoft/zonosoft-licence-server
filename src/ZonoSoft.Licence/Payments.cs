@@ -236,7 +236,12 @@ public sealed class Payments
             new("line_items[0][price_data][product_data][name]",
                 $"{Products.NameOf(licence.Product)} licence ({(yearly ? "yearly" : "monthly")}, {licence.TeamSeats} team members)"),
             new("metadata[licence_id]", licence.Id),
+            // What this payment is for, fixed now: the licence is set to this when it's paid, whatever changes later
+            new("metadata[plan]", licence.Plan),
+            new("metadata[seats]", licence.TeamSeats.ToString(CultureInfo.InvariantCulture)),
+            new("metadata[pence]", pence),
             new("subscription_data[metadata][licence_id]", licence.Id),
+            new("subscription_data[metadata][pence]", pence),
             new("subscription_data[description]", $"{licence.BusinessName} · licence ending {licence.KeyHint}"),
             new("success_url", WebsiteUrl + "/portal?paid={CHECKOUT_SESSION_ID}"),
             new("cancel_url", WebsiteUrl + "/portal?cancelled=1")
@@ -300,37 +305,49 @@ public sealed class Payments
             {
                 var licenceId = Str(obj, "metadata", "licence_id") ?? Str(obj, "client_reference_id");
                 var subscription = Str(obj, "subscription");
-                if (licenceId is null || _licences.Get(licenceId) is null) return 200;
-                if (subscription is not null) SetLink("subscription", licenceId, subscription);
-                if (Str(obj, "customer") is { } cus && _licences.Get(licenceId)?.AccountId is { } acc) SetLink("customer", acc, cus);
-                if (Str(obj, "payment_status") is "paid" or "no_payment_required")
+                if (licenceId is null || _licences.Get(licenceId) is not { } lic) return 200;
+                if (Str(obj, "payment_status") is not ("paid" or "no_payment_required")) return 200;
+
+                // What this checkout was for (fixed when it was made). A later checkout for the same licence can't change
+                // what an earlier, cheaper payment buys: the price is worked out again from the plan and members it was for.
+                var plan = Str(obj, "metadata", "plan") ?? lic.Plan;
+                var seats = int.TryParse(Str(obj, "metadata", "seats"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var st) ? st : lic.TeamSeats;
+                var expected = (long)Math.Round(CustomerService.Price(plan, seats) * 100m);
+                if (expected <= 0 || Long(obj, "amount_total") is not { } paid || paid < expected || Str(obj, "currency") is not "gbp")
                 {
-                    // The price is set by the server when the checkout is made; refuse anything that paid less
-                    var lic = _licences.Get(licenceId)!;
-                    var expected = (long)Math.Round(CustomerService.Price(lic.Plan, lic.TeamSeats) * 100m);
-                    if (Long(obj, "amount_total") is not { } paid || paid < expected || Str(obj, "currency") is { } cur && cur != "gbp")
-                    {
-                        _licences.Log(licenceId, "payment refused",
-                            $"paid {(Long(obj, "amount_total") ?? 0) / 100m:0.00} {Str(obj, "currency")}, expected {expected / 100m:0.00} gbp");
-                        return 200;
-                    }
-                    return await PaidAsync(c, licenceId, subscription, "card payment", cancel);
+                    _licences.Log(licenceId, "payment refused",
+                        $"paid {(Long(obj, "amount_total") ?? 0) / 100m:0.00} {Str(obj, "currency")}, expected {expected / 100m:0.00} gbp for {plan}, {seats} team members");
+                    return 200;
                 }
-                return 200;
+                // Accepted: only now is the subscription linked, so its invoices count as payments for this licence
+                if (subscription is not null)
+                {
+                    SetLink("subscription", licenceId, subscription);
+                    SetLink("agreed", licenceId, expected.ToString(CultureInfo.InvariantCulture));
+                }
+                if (Str(obj, "customer") is { } cus && lic.AccountId is { } acc) SetLink("customer", acc, cus);
+                if (plan != lic.Plan || seats != lic.TeamSeats)
+                    _licences.Update(licenceId, null, null, plan, seats, null, false, null, null, null);
+                return await PaidAsync(c, licenceId, subscription, "card payment", cancel);
             }
             case "invoice.paid":
             {
                 // Renewals (and the first payment): the subscription carries the licence id
                 var subscription = Str(obj, "subscription") ?? Str(obj, "parent", "subscription_details", "subscription");
                 if (subscription is null) return 200;
-                var licenceId = LocalFor("subscription", subscription)
-                    ?? Str(obj, "subscription_details", "metadata", "licence_id")
-                    ?? Str(obj, "parent", "subscription_details", "metadata", "licence_id");
-                if (licenceId is null || _licences.Get(licenceId) is null) return 200;
-                SetLink("subscription", licenceId, subscription);
-                if (Long(obj, "amount_paid") is { } amount && _licences.Get(licenceId) is { } renewing
-                    && amount < (long)Math.Round(CustomerService.Price(renewing.Plan, renewing.TeamSeats) * 100m))
-                    _licences.Log(licenceId, "check payment", $"renewal paid {amount / 100m:0.00}, less than the licence's price (team members changed?)");
+                // Only a subscription linked by an accepted checkout counts. The first invoice can arrive before the
+                // checkout event: that event does the first payment, so nothing is needed here yet.
+                var licenceId = LocalFor("subscription", subscription);
+                if (licenceId is null || _licences.Get(licenceId) is not { } renewing) return 200;
+                var agreed = long.TryParse(Link("agreed", licenceId), NumberStyles.Integer, CultureInfo.InvariantCulture, out var ag) ? ag : 0;
+                if (Long(obj, "amount_paid") is not { } amount || amount < agreed || Str(obj, "currency") is { } icur && icur != "gbp")
+                {
+                    _licences.Log(licenceId, "payment refused",
+                        $"renewal paid {(Long(obj, "amount_paid") ?? 0) / 100m:0.00} {Str(obj, "currency")}, agreed {agreed / 100m:0.00} gbp");
+                    return 200;
+                }
+                if (amount < (long)Math.Round(CustomerService.Price(renewing.Plan, renewing.TeamSeats) * 100m))
+                    _licences.Log(licenceId, "check payment", $"renewal paid {amount / 100m:0.00}, less than the licence's price now (team members added?)");
                 return await PaidAsync(c, licenceId, subscription, "renewal paid", cancel);
             }
             case "customer.subscription.updated":

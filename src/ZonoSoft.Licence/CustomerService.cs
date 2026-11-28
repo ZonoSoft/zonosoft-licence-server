@@ -53,7 +53,10 @@ public sealed class CustomerService(CustomerStore customers, LicenceStore licenc
         if (licence is null) return (200, new { ok = true });
         var business = Clip(r.BusinessName, 80);
         string? token = null;
-        if (licence.Status != "pending" &&
+        // The first token after paying, once only. The business id alone is not enough to get another token, rename
+        // the business or take over its activation: an activated copy uses its token to refresh.
+        // (If that reply is lost, the licence key from the portal activates the app instead.)
+        if (licence.Status != "pending" && !licences.IsActive(licence.Id, installId) &&
             licences.Activate(licence, installId, business, LicenceStore.DeviceLabel(r.Platform), Clip(r.Platform, 20), Clip(r.AppVersion, 20)))
             token = licensing.Token(licence, installId, business, r.Nonce, r.AppVersion);
         var account = licence.AccountId is { } id ? customers.GetAccount(id) : null;

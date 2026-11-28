@@ -322,7 +322,11 @@ admin.MapPost("/licences/{id}", (string id, LicenceChange ch, LicenceStore s, Ht
     var status = ch.Status is "active" or "revoked" or "pending" ? ch.Status : null;
     s.Update(id, ch.BusinessName, ch.Email, ch.Plan, ch.TeamSeats is { } t ? Math.Clamp(t, 1, 10000) : null, expires, ch.Expires == "",
         ch.MaxActivations is { } m ? Math.Clamp(m, 1, 50) : null, status, ch.Notes, ch.Product);
-    s.Log(id, "changed", System.Text.Json.JsonSerializer.Serialize(ch));
+    // Which fields changed, never their values (names, emails and notes are personal data)
+    var fields = new[] { ("business name", ch.BusinessName), ("email", ch.Email), ("plan", ch.Plan), ("team members", ch.TeamSeats?.ToString()),
+            ("expiry", ch.Expires), ("devices", ch.MaxActivations?.ToString()), ("status", ch.Status), ("notes", ch.Notes), ("product", ch.Product) }
+        .Where(f => f.Item2 is not null).Select(f => f.Item1);
+    s.Log(id, "changed", string.Join(", ", fields));
     return Results.Json(new { ok = true, licence = Describe(s, s.Get(id)!) });
 });
 
