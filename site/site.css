@@ -51,6 +51,7 @@ p { margin: 0 0 1em; max-width: 64ch; }
 .site-nav { display: flex; gap: 22px; margin-left: auto; align-items: center; }
 .site-nav a { color: var(--ink); text-decoration: none; font-weight: 700; white-space: nowrap; }
 .site-nav a:hover, .site-nav a[aria-current="page"] { color: var(--teal); text-decoration: underline; }
+.site-nav a.btn, .site-nav a.btn:hover { color: #fff; }
 .menu-toggle { display: none; margin-left: auto; background: none; border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; font: 700 1rem var(--body); color: var(--ink); }
 @media (max-width: 980px) {
   .menu-toggle { display: block; }
