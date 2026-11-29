@@ -118,6 +118,8 @@ Environment=ZONOSOFT_DATA=$DATA
 Environment=ZONOSOFT_ADMIN_KEY_FILE=$ETC/admin.key
 Environment=ZONOSOFT_URLS=http://127.0.0.1:5080
 Environment=DOTNET_CLI_TELEMETRY_OPTOUT=1
+# Optional settings kept on the server, e.g. ZONOSOFT_ADMIN_IPS=203.0.113.7 (only these addresses can open /admin)
+EnvironmentFile=-$ETC/admin.env
 ExecStart=$APP/app/zonosoft-licence
 Restart=always
 RestartSec=3
