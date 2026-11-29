@@ -21,7 +21,7 @@ public sealed class LicenceService(LicenceStore store, TokenSigner signer, TimeP
     /// <summary>A demo key's token only lasts this long, so a demo needs the internet each time the app opens.</summary>
     public static readonly TimeSpan DemoTokenLife = TimeSpan.FromHours(12);
 
-    private static readonly TimeZoneInfo Uk = FindUk();
+    public static readonly TimeZoneInfo Uk = FindUk();
     private static TimeZoneInfo FindUk()
     {
         try { return TimeZoneInfo.FindSystemTimeZoneById("Europe/London"); }

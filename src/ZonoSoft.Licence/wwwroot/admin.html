@@ -157,7 +157,19 @@
     <section class="card">
       <h2>Activity log</h2>
       <p class="muted">Sales and admin actions only. No sign-ins, licence checks or downloads are recorded.</p>
-      <div class="table-wrap"><table><tbody id="events"></tbody></table></div>
+      <div class="row filters">
+        <div><label for="evWhat">What happened</label><select id="evWhat"><option value="">Everything</option></select></div>
+        <div><label for="evFrom">From</label><input id="evFrom" type="date"></div>
+        <div><label for="evTo">To</label><input id="evTo" type="date"></div>
+        <div><label for="evSearch">Words</label><input id="evSearch" type="search" placeholder="Business, detail or licence id"></div>
+      </div>
+      <p class="bulk" style="margin-top:10px"><button id="evClear" type="button">Clear filters</button>
+        <button id="evPrev" type="button" disabled>Newer</button> <button id="evNext" type="button" disabled>Older</button>
+        <span id="evCount" class="muted"></span></p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>When</th><th>What</th><th>Detail</th><th>Licence</th></tr></thead>
+        <tbody id="events"></tbody>
+      </table></div>
     </section>
     </div>
   </div>
@@ -264,6 +276,32 @@ document.addEventListener("DOMContentLoaded", () => {
   let wait;
   $("licSearch").oninput = () => { clearTimeout(wait); wait = setTimeout(() => { licPage = 0; load(); }, 300); };
 });
+// The activity log: filtered on the server, 50 at a time
+let evPage = 0;
+async function loadEvents() {
+  const kinds = await api("/events/kinds");
+  const sel = $("evWhat"), keep = sel.value;
+  sel.innerHTML = `<option value="">Everything</option>` + kinds.map(k => `<option value="${esc(k)}">${esc(k)}</option>`).join("");
+  sel.value = kinds.includes(keep) ? keep : "";
+  const q = new URLSearchParams({ what: sel.value, from: $("evFrom").value, to: $("evTo").value, search: $("evSearch").value.trim(), page: evPage });
+  const r = await api("/events?" + q.toString());
+  $("events").innerHTML = r.items.map(e => `<tr><td class="muted" style="white-space:nowrap">${when(e.at)}</td><td>${esc(e.what)}</td><td>${esc(e.detail)}</td><td class="muted">${esc(e.licenceId || "")}</td></tr>`).join("")
+    || `<tr><td colspan="4" class="muted">Nothing matches these filters.</td></tr>`;
+  $("evCount").textContent = r.total ? `${r.page * r.size + 1}–${r.page * r.size + r.items.length} of ${r.total}` : "";
+  $("evPrev").disabled = r.page === 0;
+  $("evNext").disabled = (r.page + 1) * r.size >= r.total;
+  const filtered = sel.value || $("evFrom").value || $("evTo").value || $("evSearch").value.trim();
+  $("evClear").disabled = !filtered;
+}
+document.addEventListener("DOMContentLoaded", () => {
+  const again = () => { evPage = 0; loadEvents().catch(() => {}); };
+  $("evWhat").onchange = again; $("evFrom").onchange = again; $("evTo").onchange = again;
+  let wait; $("evSearch").oninput = () => { clearTimeout(wait); wait = setTimeout(again, 300); };
+  $("evPrev").onclick = () => { evPage = Math.max(0, evPage - 1); loadEvents().catch(() => {}); };
+  $("evNext").onclick = () => { evPage++; loadEvents().catch(() => {}); };
+  $("evClear").onclick = () => { $("evWhat").value = ""; $("evFrom").value = ""; $("evTo").value = ""; $("evSearch").value = ""; again(); };
+});
+
 async function load() {
   loadPayments().catch(() => {});
   loadVault().catch(() => {});
@@ -296,8 +334,7 @@ async function load() {
   }).join("") || `<tr><td colspan="9" class="muted">No licences yet.</td></tr>`;
   const files = await api("/downloads");
   $("downloads").innerHTML = files.map(f => `<tr><td><input type="checkbox" class="selFile" value="${esc(f.name)}" aria-label="Select ${esc(f.name)}"></td><td><a href="/downloads/${encodeURIComponent(f.name)}">${esc(f.name)}</a><div class="muted">SHA-256 ${esc(f.sha256.slice(0, 16))}…</div></td><td>${f.product === "hr-team" ? "ZonoSoft HR Team" : "ZonoSoft HR"} · ${esc(f.platform)}</td><td>${esc(f.version)}</td><td>${(f.bytes / 1048576).toFixed(1)} MB</td><td>${when(f.uploadedUtc)}</td><td><button class="danger" data-delfile="${esc(f.name)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="7" class="muted">No downloads yet — upload the builds above.</td></tr>`;
-  const ev = await api("/events");
-  $("events").innerHTML = ev.map(e => `<tr><td class="muted">${when(e.at)}</td><td>${esc(e.what)}</td><td>${esc(e.detail)}</td><td class="muted">${esc(e.licenceId || "")}</td></tr>`).join("");
+  loadEvents().catch(() => {});
   window.licences = list;
   $("allLic").checked = false; $("allFiles").checked = false;
   updateBulk();

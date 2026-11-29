@@ -345,7 +345,15 @@ admin.MapGet("/licences", (LicenceStore s, int? page, string? search) =>
     var p = Math.Max(0, page ?? 0);
     return Results.Json(new { items = all.Skip(p * size).Take(size).Select(l => Describe(s, l)), total = all.Count, page = p, size });
 });
-admin.MapGet("/events", (LicenceStore s) => Results.Json(s.Events().Select(e => new { e.At, e.LicenceId, e.What, e.Detail })));
+// The activity log, filtered and a page at a time (?what=&from=YYYY-MM-DD&to=YYYY-MM-DD&search=&page=)
+admin.MapGet("/events", (LicenceStore s, string? what, string? from, string? to, string? search, int? page) =>
+{
+    DateOnly? Day(string? v) => DateOnly.TryParseExact(v, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var d) ? d : null;
+    const int size = 50;
+    var (items, total) = s.FindEvents(what, Day(from), Day(to), search is { Length: > 100 } ? search[..100] : search, Math.Clamp(page ?? 0, 0, 100_000), size);
+    return Results.Json(new { items = items.Select(e => new { e.At, e.LicenceId, e.What, e.Detail }), total, page = page ?? 0, size });
+});
+admin.MapGet("/events/kinds", (LicenceStore s) => Results.Json(s.EventKinds()));
 
 admin.MapGet("/products", () => Results.Json(Products.All));
 

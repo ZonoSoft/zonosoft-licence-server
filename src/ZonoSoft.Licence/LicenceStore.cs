@@ -570,6 +570,52 @@ public sealed class LicenceStore
         cmd.ExecuteNonQuery();
     }
 
+    /// <summary>
+    /// The activity log, filtered: what happened (exact kind), a date range (UK dates, inclusive), and words found in
+    /// the detail, kind or licence id. Newest first, a page at a time; also says how many match in all.
+    /// </summary>
+    public (List<(string At, string? LicenceId, string What, string Detail)> Items, int Total) FindEvents(
+        string? what, DateOnly? from, DateOnly? to, string? search, int page, int size)
+    {
+        using var c = Open();
+        var where = new List<string>();
+        using var count = c.CreateCommand();
+        using var cmd = c.CreateCommand();
+        void Param(string name, object value) { count.Parameters.AddWithValue(name, value); cmd.Parameters.AddWithValue(name, value); }
+        if (!string.IsNullOrWhiteSpace(what)) { where.Add("what = $what"); Param("$what", what.Trim()); }
+        // Stored times are UTC; a UK day runs from its local midnight
+        var uk = LicenceService.Uk;
+        if (from is { } f) { where.Add("at >= $from"); Param("$from", TimeZoneInfo.ConvertTimeToUtc(f.ToDateTime(TimeOnly.MinValue), uk).ToString("o", CultureInfo.InvariantCulture)); }
+        if (to is { } t) { where.Add("at < $to"); Param("$to", TimeZoneInfo.ConvertTimeToUtc(t.AddDays(1).ToDateTime(TimeOnly.MinValue), uk).ToString("o", CultureInfo.InvariantCulture)); }
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            where.Add("(detail LIKE $q ESCAPE '\\' OR what LIKE $q ESCAPE '\\' OR IFNULL(licence_id, '') LIKE $q ESCAPE '\\')");
+            Param("$q", "%" + search.Trim().Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%");
+        }
+        var filter = where.Count == 0 ? "" : " WHERE " + string.Join(" AND ", where);
+        count.CommandText = "SELECT COUNT(*) FROM events" + filter + ";";
+        var total = Convert.ToInt32(count.ExecuteScalar(), CultureInfo.InvariantCulture);
+        cmd.CommandText = "SELECT at, licence_id, what, detail FROM events" + filter + " ORDER BY id DESC LIMIT $n OFFSET $o;";
+        cmd.Parameters.AddWithValue("$n", size);
+        cmd.Parameters.AddWithValue("$o", Math.Max(0, page) * size);
+        using var r = cmd.ExecuteReader();
+        var list = new List<(string, string?, string, string)>();
+        while (r.Read()) list.Add((r.GetString(0), r.IsDBNull(1) ? null : r.GetString(1), r.GetString(2), r.GetString(3)));
+        return (list, total);
+    }
+
+    /// <summary>The kinds of thing in the log (for the filter list).</summary>
+    public List<string> EventKinds()
+    {
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT DISTINCT what FROM events ORDER BY what;";
+        using var r = cmd.ExecuteReader();
+        var list = new List<string>();
+        while (r.Read()) list.Add(r.GetString(0));
+        return list;
+    }
+
     public List<(string At, string? LicenceId, string What, string Detail)> Events(int limit = 200)
     {
         using var c = Open();
