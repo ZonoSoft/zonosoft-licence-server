@@ -390,10 +390,37 @@ async function loadHrServer() {
   if (h.setupToken)
     html += `<p><strong>Not set up yet.</strong> Open the address and enter this one-time setup token:</p><div class="key">${esc(h.setupToken)}</div>
              <p class="muted">The token disappears from here once the server is set up.</p>`;
-  else html += `<p>Set up. Sign in on its admin page as the server admin you chose.</p>`;
+  else {
+    html += `<p>Set up. Sign in on its admin page as the server admin.</p>
+      <details id="hrReveal"${hrRevealOpen ? " open" : ""}><summary>Reveal sign-in details</summary><div class="reveal">`;
+    for (const a of h.admins || []) {
+      html += `<p>Server admin username: <strong>${esc(a)}</strong> <button data-hrreset="${esc(a)}">Reset password</button></p>`;
+    }
+    if (!(h.admins || []).length) html += `<p class="muted">No server admin found yet.</p>`;
+    if (h.resetPending) html += `<p class="muted">Making a temporary password…</p>`;
+    if (h.temporary)
+      html += `<p>Temporary password for <strong>${esc(h.temporary.username)}</strong>:</p><div class="key">${esc(h.temporary.password)}</div>
+        <p class="muted">Sign in with it at ${esc(h.address || "the server")}/admin/ — you'll be asked to choose your own straight away.
+        It stops working ${esc(when(h.temporary.until))} and disappears from here once you've changed it.</p>`;
+    html += `<p class="muted">The server never stores passwords, only a one-way check, so a forgotten password can't be shown: reset it instead.</p></div></details>`;
+  }
   el.innerHTML = html;
   el.classList.remove("muted");
+  const det = $("hrReveal");
+  if (det) det.ontoggle = () => { hrRevealOpen = det.open; };
+  for (const b of el.querySelectorAll("[data-hrreset]")) b.onclick = async () => {
+    if (!confirm(`Give ${b.dataset.hrreset} a temporary password? Their current password stops working at once.`)) return;
+    await api("/hr-server/reset", { username: b.dataset.hrreset });
+    hrRevealOpen = true;
+    for (let i = 0; i < 15; i++) {
+      await new Promise(r => setTimeout(r, 2000));
+      const s = await api("/hr-server");
+      if (!s.resetPending && s.temporary) break;
+    }
+    loadHrServer();
+  };
 }
+let hrRevealOpen = false;
 
 async function loadVault() {
   const items = await api("/vault");

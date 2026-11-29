@@ -461,15 +461,36 @@ admin.MapGet("/hr-server", () =>
     var status = Read("hr-server.txt");
     var lines = (status ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
         .Select(l => l.Split('=', 2)).Where(p => p.Length == 2).ToDictionary(p => p[0], p => p[1]);
+    var admins = (lines.GetValueOrDefault("admins") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    var temp = (Read("hr-admin-temp") ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .Select(l => l.Split('=', 2)).Where(p => p.Length == 2).ToDictionary(p => p[0], p => p[1]);
     return Results.Json(new
     {
         installed = status is not null,
+        admins,
+        temporary = temp.ContainsKey("password")
+            ? new { username = temp.GetValueOrDefault("username"), password = temp.GetValueOrDefault("password"), until = temp.GetValueOrDefault("until") }
+            : null,
+        resetPending = File.Exists(Path.Combine(dataDir, "hr-reset-request")),
         address = lines.GetValueOrDefault("address"),
         version = lines.GetValueOrDefault("version"),
         running = lines.GetValueOrDefault("running") == "yes",
         checkedUtc = lines.GetValueOrDefault("checked"),
         setupToken = Read("hr-setup-token")
     });
+});
+
+// Asks this machine's root-run updater (deploy/install-hr-server.sh) to give a ZonoSoft HR Server admin a temporary
+// password; the result appears on the admin page within a few seconds. This service never touches the HR server.
+admin.MapPost("/hr-server/reset", (HrAdminReset r, LicenceStore s) =>
+{
+    var name = (r.Username ?? "").Trim();
+    if (name.Length is < 3 or > 40 || !name.All(ch => char.IsLetterOrDigit(ch) || ch is '.' or '-' or '_'))
+        return Results.Json(new { ok = false, message = "That isn't a server admin's username." }, statusCode: 400);
+    File.WriteAllText(Path.Combine(dataDir, "hr-reset-request"), name);
+    File.WriteAllText(Path.Combine(dataDir, "update-now"), DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture));
+    s.Log(null, "hr server admin reset", name);
+    return Results.Json(new { ok = true });
 });
 
 admin.MapGet("/vault", (Vault v) => Results.Json(v.All()));
@@ -511,6 +532,7 @@ admin.MapGet("/backup", (LicenceStore s) =>
 
 app.Run();
 
+public sealed record HrAdminReset(string? Username);
 public sealed record NewLicence(string BusinessName, string? Email, string? Plan, int? TeamSeats, string? Expires, int? MaxActivations, string? Notes, string? Product = null);
 public sealed record LicenceChange(string? BusinessName, string? Email, string? Plan, int? TeamSeats, string? Expires, int? MaxActivations, string? Status, string? Notes, string? Product = null);
 
