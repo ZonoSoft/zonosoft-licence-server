@@ -329,6 +329,11 @@ fi
 [ -n "$INSTALL" ] || bash "$SRC/deploy/import-downloads.sh" >> "$LOG" 2>&1 || true
 # ZonoSoft's own ZonoSoft HR Server: installs a newly imported package, and keeps the admin page's status current
 [ -n "$INSTALL" ] || bash "$SRC/deploy/install-hr-server.sh" >> "$LOG" 2>&1 || true
+# A newly installed ZonoSoft HR Server gets its https address in this same pass
+if [ -z "$INSTALL" ] && [ -x /opt/zonosoft-hr-server/zonosoft-hr-server ] \
+   && getent ahostsv4 "$HRD" | awk '{print $1}' | grep -qx "$SERVER_IP" && ! grep -q "^$HRD {" /etc/caddy/Caddyfile 2>/dev/null; then
+  ZONOSOFT_FROM_UPDATER=1 bash "$SRC/deploy/install.sh" >> "$LOG" 2>&1 || true
+fi
 UPDATE
 cat > "/etc/systemd/system/$SVC-update.service" <<UNIT
 [Unit]
@@ -346,6 +351,17 @@ OnUnitActiveSec=15min
 [Install]
 WantedBy=timers.target
 UNIT
+# "Check now": the licence service writes $DATA/update-now when asked (POST /api/v1/check-updates), and this starts
+# the same signed-update check straight away (the service itself never gets to run anything as root)
+cat > "/etc/systemd/system/$SVC-update.path" <<UNIT
+[Unit]
+Description=Check for ZonoSoft licence server updates when asked
+[Path]
+PathModified=$DATA/update-now
+Unit=$SVC-update.service
+[Install]
+WantedBy=multi-user.target
+UNIT
 
 systemctl daemon-reload
 # Bring in any new app installers now (the timer also checks every 15 minutes)
@@ -361,6 +377,7 @@ done
 if [ "$STARTED" = 0 ] && [ "$MOVED" = 1 ]; then undo_move; fi
 trap - EXIT
 systemctl enable -q --now "$SVC-update.timer"
+systemctl enable -q --now "$SVC-update.path" 2>/dev/null || true
 
 # The move worked: the previous service, user and folders are removed (a copy of the old folders is kept with the backups
 # for 30 days, readable by root only)

@@ -97,6 +97,20 @@ app.MapGet("/api/v1/health", () => Results.Json(new { ok = true, time = DateTime
 // The server's time, signed together with the app's one-off code n (nothing is recorded)
 app.MapGet("/api/v1/time", (string? n, LicenceService svc) => Results.Json(new { ok = true, token = svc.SignedTime(n) }))
     .RequireRateLimiting("refresh");
+// "Check for updates now": asked by ZonoSoft's publishing tools straight after a release, so it goes live at once
+// rather than at the next 15-minute check. It only starts the usual check (which installs nothing that ZonoSoft
+// hasn't signed), so it's safe for anyone to call; it runs at most once every 30 seconds.
+long lastUpdateCheck = 0;
+app.MapPost("/api/v1/check-updates", () =>
+{
+    var now = Environment.TickCount64;
+    var last = Interlocked.Read(ref lastUpdateCheck);
+    if (last != 0 && now - last < 30_000) return Results.Json(new { ok = true, started = false });
+    Interlocked.Exchange(ref lastUpdateCheck, now);
+    try { File.WriteAllText(Path.Combine(dataDir, "update-now"), DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture)); }
+    catch (IOException) { return Results.Json(new { ok = false }, statusCode: 503); }
+    return Results.Json(new { ok = true, started = true });
+});
 app.MapGet("/api/v1/public-key", (TokenSigner s) => Results.Text(s.PublicKeyPem, "text/plain"));
 app.MapPost("/api/v1/activate", (ActivateRequest r, LicenceService svc, HttpContext c) => Send(svc.Activate(r))).RequireRateLimiting("activate");
 app.MapPost("/api/v1/refresh", (RefreshRequest r, LicenceService svc, HttpContext c) => Send(svc.Refresh(r))).RequireRateLimiting("refresh");
