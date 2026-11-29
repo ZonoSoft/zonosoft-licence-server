@@ -141,6 +141,10 @@ rm -rf "$APP/site.old"; [ -d "$APP/site" ] && mv "$APP/site" "$APP/site.old"; mv
 SERVER_IP=$(hostname -I | awk '{print $1}')
 points_here() { getent ahostsv4 "$1" | awk '{print $1}' | grep -qx "$SERVER_IP"; }
 WEB="${WEB_DOMAIN:-zonosoft.co.uk}"
+HR_DOMAIN="${HR_DOMAIN:-hr.administration.zonosoft.co.uk}"
+
+# ZonoSoft's own ZonoSoft HR Server (only once its signed package has been imported)
+bash "$APP/src/deploy/install-hr-server.sh" || echo "!! ZonoSoft HR Server wasn't installed (see above); the licence server carries on"
 
 cat > /etc/caddy/Caddyfile.new <<CADDY
 $DOMAIN {
@@ -193,6 +197,18 @@ $WEB {
         rewrite * /404.html
         file_server
     }
+}
+CADDY
+fi
+if points_here "$HR_DOMAIN" && [ -x /opt/zonosoft-hr-server/zonosoft-hr-server ]; then
+cat >> /etc/caddy/Caddyfile.new <<CADDY
+
+$HR_DOMAIN {
+    encode zstd gzip
+    request_body {
+        max_size 2GB
+    }
+    reverse_proxy 127.0.0.1:5090
 }
 CADDY
 fi
@@ -301,7 +317,9 @@ if [ -n "$TARGET" ] && [ "$TARGET" != "$HEAD" ]; then
   fi
 fi
 SERVER_IP=$(hostname -I | awk '{print $1}')
-for d in zonosoft.co.uk www.zonosoft.co.uk; do
+HRD=hr.administration.zonosoft.co.uk
+[ -x /opt/zonosoft-hr-server/zonosoft-hr-server ] && HRS="$HRD" || HRS=""
+for d in zonosoft.co.uk www.zonosoft.co.uk $HRS; do
   if getent ahostsv4 "$d" | awk '{print $1}' | grep -qx "$SERVER_IP" && ! grep -q "^$d {" /etc/caddy/Caddyfile 2>/dev/null; then CHANGED=1; fi
 done
 if [ "$CHANGED" = 1 ]; then
@@ -309,6 +327,8 @@ if [ "$CHANGED" = 1 ]; then
 fi
 # New app installers for the website (only builds signed by ZonoSoft are imported)
 [ -n "$INSTALL" ] || bash "$SRC/deploy/import-downloads.sh" >> "$LOG" 2>&1 || true
+# ZonoSoft's own ZonoSoft HR Server: installs a newly imported package, and keeps the admin page's status current
+[ -n "$INSTALL" ] || bash "$SRC/deploy/install-hr-server.sh" >> "$LOG" 2>&1 || true
 UPDATE
 cat > "/etc/systemd/system/$SVC-update.service" <<UNIT
 [Unit]

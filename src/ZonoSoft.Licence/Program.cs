@@ -434,6 +434,30 @@ admin.MapPost("/downloads/{name}/delete", (string name, Downloads d, LicenceStor
 });
 
 // Private backups (admin key only; encrypted on disk; never on the website)
+// ZonoSoft's own ZonoSoft HR Server on this machine (deploy/install-hr-server.sh): its address, version and, until
+// it's set up, its one-time setup token (copied by the installer to a file only root and this service can read)
+admin.MapGet("/hr-server", () =>
+{
+    var etc = Path.GetDirectoryName(Path.GetFullPath(adminKeyFile))!;
+    string? Read(string name)
+    {
+        var f = Path.Combine(etc, name);
+        try { return File.Exists(f) ? File.ReadAllText(f).Trim() : null; } catch (IOException) { return null; } catch (UnauthorizedAccessException) { return null; }
+    }
+    var status = Read("hr-server.txt");
+    var lines = (status ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .Select(l => l.Split('=', 2)).Where(p => p.Length == 2).ToDictionary(p => p[0], p => p[1]);
+    return Results.Json(new
+    {
+        installed = status is not null,
+        address = lines.GetValueOrDefault("address"),
+        version = lines.GetValueOrDefault("version"),
+        running = lines.GetValueOrDefault("running") == "yes",
+        checkedUtc = lines.GetValueOrDefault("checked"),
+        setupToken = Read("hr-setup-token")
+    });
+});
+
 admin.MapGet("/vault", (Vault v) => Results.Json(v.All()));
 admin.MapPost("/vault", async (HttpContext c, Vault v, LicenceStore s) =>
 {

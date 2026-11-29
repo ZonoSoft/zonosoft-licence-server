@@ -10,6 +10,8 @@ KEY=/etc/zonosoft-licence/import.key
 RELEASE_PUB=/etc/zonosoft-licence/release.pub
 DL=/var/lib/zonosoft-licence/downloads
 RUNAS=zonosoft
+# ZonoSoft's own ZonoSoft HR Server package: root only, never on the Download page (deploy/install-hr-server.sh)
+PKGS=/var/lib/zonosoft-hr-packages
 [ -f "$KEY" ] || exit 0
 git ls-remote --exit-code --heads "$REPO" dist >/dev/null 2>&1 || exit 0
 if [ -d "$DIST/.git" ]; then
@@ -24,7 +26,9 @@ while read -r sha name sig; do
   [[ "$name" =~ ^(ZonoSoftHR|Shifenza)[A-Za-z0-9._-]+$ ]] || continue
   [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || continue
   [[ "${sig:-}" =~ ^[A-Za-z0-9+/=]+$ ]] || { echo "!! $name has no release signature, so it wasn't imported"; continue; }
-  if [ -f "$DL/$name" ] && [ "$(cat "$DL/$name.sha256" 2>/dev/null)" = "$sha" ]; then continue; fi
+  dest="$DL"; owner="$RUNAS"
+  if [[ "$name" =~ ^ZonoSoftHRServer- ]]; then install -d -m 0700 "$PKGS"; dest="$PKGS"; owner=root; fi
+  if [ -f "$dest/$name" ] && [ "$(cat "$dest/$name.sha256" 2>/dev/null)" = "$sha" ]; then continue; fi
   tmp=$(mktemp -d)
   printf '%s' "$sig" | base64 -d > "$tmp/sig" 2>/dev/null || true
   if ! printf 'ZonoSoftHR release %s %s' "$name" "$sha" | openssl dgst -sha256 -verify "$RELEASE_PUB" -signature "$tmp/sig" >/dev/null 2>&1; then
@@ -36,9 +40,9 @@ while read -r sha name sig; do
        -in "$DIST/dist/$name.key.enc" -out "$tmp/k" 2>/dev/null \
      && openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -in "$DIST/dist/$name.enc" -out "$tmp/f" -pass "file:$tmp/k" 2>/dev/null \
      && [ "$(sha256sum "$tmp/f" | cut -d' ' -f1)" = "$sha" ]; then
-    install -o "$RUNAS" -g "$RUNAS" -m 0640 "$tmp/f" "$DL/$name"
-    echo "$sha" > "$DL/$name.sha256"; chown "$RUNAS:$RUNAS" "$DL/$name.sha256"
-    echo "$sig" > "$DL/$name.sig"; chown "$RUNAS:$RUNAS" "$DL/$name.sig"
+    install -o "$owner" -g "$owner" -m 0640 "$tmp/f" "$dest/$name"
+    echo "$sha" > "$dest/$name.sha256"; chown "$owner:$owner" "$dest/$name.sha256"
+    echo "$sig" > "$dest/$name.sig"; chown "$owner:$owner" "$dest/$name.sig"
     echo "== Imported $name"
   else
     echo "!! $name couldn't be imported (wrong key or damaged file)"

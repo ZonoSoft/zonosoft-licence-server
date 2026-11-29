@@ -107,6 +107,12 @@
 
 
     <section class="card">
+      <h2>ZonoSoft HR Server</h2>
+      <p class="muted">ZonoSoft's own company server for its own staff and testing. Customers' data is never kept here.</p>
+      <div id="hrServer" class="muted">Checking…</div>
+    </section>
+
+    <section class="card">
       <h2>Private vault</h2>
       <p class="muted">ZonoSoft's own backups, such as the Android signing password. Only this admin key can see or download them; they're encrypted on the server and never on the website.</p>
       <p><input type="file" id="vaultFile"> <button id="vaultGo">Save to vault</button> <span id="vaultMsg" class="muted"></span></p>
@@ -195,6 +201,7 @@ document.addEventListener("DOMContentLoaded", () => {
 async function load() {
   loadPayments().catch(() => {});
   loadVault().catch(() => {});
+  loadHrServer().catch(() => {});
   if (!$("nProduct").options.length) {
     const products = await api("/products");
     $("nProduct").innerHTML = products.map(p => `<option value="${esc(p.id)}" title="${esc(p.covers)}">${esc(p.name)}</option>`).join("");
@@ -373,6 +380,20 @@ $("downloads").onclick = async e => {
   await api(`/downloads/${encodeURIComponent(b.dataset.delfile)}/delete`, {});
   load();
 };
+
+async function loadHrServer() {
+  const h = await api("/hr-server");
+  const el = $("hrServer");
+  if (!h.installed) { el.textContent = "Not installed yet. It installs itself within about 30 minutes of a new server package being published."; return; }
+  const link = h.address ? `<a href="${esc(h.address)}/admin/" target="_blank" rel="noopener">${esc(h.address)}</a>` : "(waiting for its web address)";
+  let html = `<p>Address: ${link}<br>Version: ${esc(h.version || "?")} · ${h.running ? "running" : "<strong>not running</strong>"} · checked ${esc(when(h.checkedUtc))}</p>`;
+  if (h.setupToken)
+    html += `<p><strong>Not set up yet.</strong> Open the address and enter this one-time setup token:</p><div class="key">${esc(h.setupToken)}</div>
+             <p class="muted">The token disappears from here once the server is set up.</p>`;
+  else html += `<p>Set up. Sign in on its admin page as the server admin you chose.</p>`;
+  el.innerHTML = html;
+  el.classList.remove("muted");
+}
 
 async function loadVault() {
   const items = await api("/vault");
