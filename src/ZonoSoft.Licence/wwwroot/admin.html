@@ -33,6 +33,16 @@
   input[type=checkbox] { width:auto; transform:scale(1.2); }
   .bulk { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin:0 0 10px; }
   .bulk button:disabled { opacity:.45; cursor:default; }
+  /* Tabs: one area of the admin page at a time */
+  .tabs { display:flex; gap:4px; overflow-x:auto; margin:0 0 16px; border-bottom:1px solid var(--line); scrollbar-width:thin; }
+  .tabs button { border:0; border-bottom:3px solid transparent; border-radius:0; background:none; padding:10px 14px; color:var(--muted); white-space:nowrap; }
+  .tabs button:hover { color:var(--ink); }
+  .tabs button[aria-selected="true"] { color:var(--accent); border-bottom-color:var(--accent); }
+  .tabs button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+  .tabs .count { display:inline-block; min-width:18px; margin-left:6px; padding:0 6px; border-radius:99px; background:#fff7ed; color:var(--warn); font-size:12px; }
+  [data-tab][hidden] { display:none; }
+  .head { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin:0 0 12px; }
+  .head h2 { margin:0; }
 </style>
 </head>
 <body>
@@ -49,6 +59,16 @@
   </section>
 
   <div id="app" class="hidden">
+    <nav class="tabs" role="tablist" aria-label="Admin areas">
+      <button role="tab" id="tab-licences" aria-controls="panel-licences" data-go="licences">Licences</button>
+      <button role="tab" id="tab-new" aria-controls="panel-new" data-go="new">New licence</button>
+      <button role="tab" id="tab-payments" aria-controls="panel-payments" data-go="payments">Payments</button>
+      <button role="tab" id="tab-downloads" aria-controls="panel-downloads" data-go="downloads">Downloads</button>
+      <button role="tab" id="tab-hr" aria-controls="panel-hr" data-go="hr">ZonoSoft HR Server</button>
+      <button role="tab" id="tab-vault" aria-controls="panel-vault" data-go="vault">Vault and log</button>
+    </nav>
+
+    <div data-tab="payments" id="panel-payments" role="tabpanel" aria-labelledby="tab-payments" hidden>
     <section class="card">
       <h2>Card and PayPal payments (Stripe)</h2>
       <div id="payStatus" class="muted">Checking…</div>
@@ -58,7 +78,9 @@
         <p><button class="primary" id="stripeSave">Connect</button> <span id="stripeMsg" class="muted"></span></p>
       </details>
     </section>
+    </div>
 
+    <div data-tab="new" id="panel-new" role="tabpanel" aria-labelledby="tab-new" hidden>
     <section class="card">
       <h2>New licence</h2>
       <div class="row">
@@ -78,9 +100,11 @@
         <p><button id="copyKey">Copy</button></p>
       </div>
     </section>
+    </div>
 
+    <div data-tab="licences" id="panel-licences" role="tabpanel" aria-labelledby="tab-licences" hidden>
     <section class="card">
-      <h2>Licences <button id="refresh" style="float:right">Refresh</button></h2>
+      <div class="head"><h2>Licences</h2><span><button id="toNew" class="primary" type="button">+ New licence</button> <button id="refresh">Refresh</button></span></div>
       <div class="bulk"><span id="licCount" class="muted">None selected</span>
         <button class="danger" id="bulkCancel" disabled>Cancel selected</button>
         <button id="bulkRelease" disabled>Deactivate devices</button>
@@ -92,7 +116,9 @@
         <tbody id="rows"></tbody>
       </table></div>
     </section>
+    </div>
 
+    <div data-tab="downloads" id="panel-downloads" role="tabpanel" aria-labelledby="tab-downloads" hidden>
     <section class="card">
       <h2>Downloads on the website</h2>
       <p class="muted">Upload the builds with their own file names (e.g. ZonoSoft HR-v0.38.0-Windows-Setup.exe, ZonoSoft HR-v0.38.0-Android.apk, ZonoSoftHRTeam-v0.38.0-Windows-Setup.exe, ZonoSoftHRTeam-v0.38.0-Android.apk). The website offers the newest of each.</p>
@@ -104,14 +130,17 @@
         <tbody id="downloads"></tbody>
       </table></div>
     </section>
+    </div>
 
-
+    <div data-tab="hr" id="panel-hr" role="tabpanel" aria-labelledby="tab-hr" hidden>
     <section class="card">
       <h2>ZonoSoft HR Server</h2>
       <p class="muted">ZonoSoft's own company server for its own staff and testing. Customers' data is never kept here.</p>
       <div id="hrServer" class="muted">Checking…</div>
     </section>
+    </div>
 
+    <div data-tab="vault" id="panel-vault" role="tabpanel" aria-labelledby="tab-vault" hidden>
     <section class="card">
       <h2>Private vault</h2>
       <p class="muted">ZonoSoft's own backups, such as the Android signing password. Only this admin key can see or download them; they're encrypted on the server and never on the website.</p>
@@ -120,9 +149,17 @@
     </section>
 
     <section class="card">
-      <details><summary>Activity log</summary><div class="table-wrap"><table><tbody id="events"></tbody></table></div></details>
+      <h2>Backup</h2>
+      <p class="muted">The licence database, for keeping somewhere safe. The server also backs itself up every day.</p>
       <p><button id="backup">Download a backup of the licence database</button></p>
     </section>
+
+    <section class="card">
+      <h2>Activity log</h2>
+      <p class="muted">Sales and admin actions only. No sign-ins, licence checks or downloads are recorded.</p>
+      <div class="table-wrap"><table><tbody id="events"></tbody></table></div>
+    </section>
+    </div>
   </div>
 </main>
 <dialog id="keyDialog" aria-labelledby="keyDialogTitle" style="border:1px solid #ccc;border-radius:12px;padding:24px;max-width:560px">
@@ -133,6 +170,35 @@
 </dialog>
 <script>
 const $ = id => document.getElementById(id);
+
+// Tabs: one area at a time. The tab is kept in the address (#downloads etc.), so a refresh comes back to it.
+const tabNames = ["licences", "new", "payments", "downloads", "hr", "vault"];
+function showTab(name, focus) {
+  if (!tabNames.includes(name)) name = "licences";
+  for (const b of document.querySelectorAll(".tabs [role=tab]")) {
+    const on = b.dataset.go === name;
+    b.setAttribute("aria-selected", on ? "true" : "false");
+    b.tabIndex = on ? 0 : -1;
+    if (on && focus) b.focus();
+  }
+  for (const p of document.querySelectorAll("[data-tab]")) p.hidden = p.dataset.tab !== name;
+  if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
+}
+document.addEventListener("DOMContentLoaded", () => {
+  const tabs = [...document.querySelectorAll(".tabs [role=tab]")];
+  for (const b of tabs) {
+    b.onclick = () => showTab(b.dataset.go);
+    b.onkeydown = e => {
+      const i = tabs.indexOf(b);
+      const next = e.key === "ArrowRight" ? tabs[(i + 1) % tabs.length] : e.key === "ArrowLeft" ? tabs[(i - 1 + tabs.length) % tabs.length]
+                 : e.key === "Home" ? tabs[0] : e.key === "End" ? tabs[tabs.length - 1] : null;
+      if (next) { e.preventDefault(); showTab(next.dataset.go, true); }
+    };
+  }
+  $("toNew").onclick = () => showTab("new");
+  showTab(location.hash.slice(1));
+});
+window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
 let key = sessionStorage.getItem("zonosoftAdmin") || "";
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const when = s => s ? new Date(s).toLocaleString("en-GB", {day:"numeric", month:"short", year:"numeric", hour:"2-digit", minute:"2-digit"}) : "";
@@ -339,7 +405,7 @@ $("rows").onclick = async e => {
   }
   if (b.dataset.newkey && confirm("Make a new key? The old key stops working for new activations (current ones keep working).")) {
     const j = await api(`/licences/${b.dataset.newkey}/new-key`, {});
-    $("newKeyText").textContent = j.key; $("newKey").classList.remove("hidden"); window.scrollTo(0, 0);
+    $("newKeyText").textContent = j.key; $("newKey").classList.remove("hidden"); showTab("new"); window.scrollTo(0, 0);
   }
   if (b.dataset.edit) {
     const l = window.licences.find(x => x.id === b.dataset.edit);
