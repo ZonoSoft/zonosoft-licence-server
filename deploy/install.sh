@@ -38,13 +38,22 @@ fi
 
 # .NET SDK (only to build the server)
 if [ ! -x /opt/dotnet/dotnet ]; then
-  curl -fsSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh
-  bash /tmp/dotnet-install.sh --channel 10.0 --install-dir /opt/dotnet
+  DN=$(mktemp -d)
+  curl -fsSL https://dot.net/v1/dotnet-install.sh -o "$DN/dotnet-install.sh"
+  bash "$DN/dotnet-install.sh" --channel 10.0 --install-dir /opt/dotnet
+  rm -rf "$DN"
 fi
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 
-# The code
-if [ -d "$APP/src/.git" ]; then git -C "$APP/src" fetch -q origin main && git -C "$APP/src" reset -q --hard origin/main; else rm -rf "$APP/src"; git clone -q "$REPO" "$APP/src"; fi
+# The code. Run by hand (as root), this takes the latest code; run by the updater, the updater has already checked and
+# checked out the signed version, so it's used as it is.
+if [ "${ZONOSOFT_FROM_UPDATER:-}" != 1 ]; then
+  if [ -d "$APP/src/.git" ]; then git -C "$APP/src" fetch -q origin main && git -C "$APP/src" reset -q --hard origin/main; else rm -rf "$APP/src"; git clone -q "$REPO" "$APP/src"; fi
+fi
+# ZonoSoft's release signing public key: the updater only installs code signed with it, and only signed builds go on
+# the Download page. Installed once; replacing it needs root on the server.
+install -d -m 0755 "$ETC"
+[ -f "$ETC/release.pub" ] || install -m 0644 "$APP/src/deploy/release.pub" "$ETC/release.pub"
 install -d "$APP"
 /opt/dotnet/dotnet publish "$APP/src/src/ZonoSoft.Licence" -c Release -r linux-x64 --self-contained true -o "$APP/app.new" -v quiet
 rm -rf "$APP/app.old"; [ -d "$APP/app" ] && mv "$APP/app" "$APP/app.old"; mv "$APP/app.new" "$APP/app"
@@ -203,20 +212,35 @@ else
 fi
 echo "== Web addresses: $(grep -E '^[a-z].* \{$' /etc/caddy/Caddyfile | tr -d '{' | xargs)"
 
-# Daily backup of the licence database (kept 30 days) and the signing key
+# Daily backup of the licence database (kept 30 days). The keys are kept apart from the database backups, in a
+# root-only folder, so a copy of the backups folder alone doesn't hold the key to the encrypted details in it.
 cat > "/etc/cron.daily/$SVC-backup" <<'BACKUP'
 #!/bin/sh
 B=/var/backups/zonosoft-licence
+K=/var/backups/zonosoft-licence-keys
 D=/var/lib/zonosoft-licence
-mkdir -p -m 700 "$B"
+mkdir -p -m 700 "$B" "$K"
 sqlite3 "$D/licences.db" ".backup $B/licences-$(date +%F).db"
-cp -n "$D/signing-key.pem" "$B/signing-key.pem" 2>/dev/null || true
-cp -n "$D/secret.key" "$B/secret.key" 2>/dev/null || true
+cp -n "$D/signing-key.pem" "$K/signing-key.pem" 2>/dev/null || true
+cp -n "$D/secret.key" "$K/secret.key" 2>/dev/null || true
+# Keys from before they were kept apart
+for f in signing-key.pem secret.key; do
+  if [ -f "$B/$f" ]; then
+    if [ -f "$K/$f" ]; then shred -u "$B/$f"; else mv "$B/$f" "$K/$f"; fi
+  fi
+done
+chmod 600 "$K"/* 2>/dev/null || true
 [ -d "$D/vault" ] && { mkdir -p -m 700 "$B/vault"; cp "$D"/vault/*.vault "$B/vault/" 2>/dev/null || true; chmod 600 "$B"/vault/* 2>/dev/null || true; }
 chmod 600 "$B"/*.db "$B"/*.pem "$B"/*.key "$B"/*.tar.gz 2>/dev/null || true
 find "$B" -maxdepth 1 \( -name 'licences-*.db' -o -name 'previous-*.tar.gz' \) -mtime +30 -delete
 BACKUP
 chmod 755 "/etc/cron.daily/$SVC-backup"
+"/etc/cron.daily/$SVC-backup" || true
+
+# The system log can't fill the disk
+install -d -m 0755 /etc/systemd/journald.conf.d
+printf '[Journal]\nSystemMaxUse=200M\nSystemMaxFileSize=20M\n' > /etc/systemd/journald.conf.d/zonosoft.conf
+systemctl restart systemd-journald 2>/dev/null || true
 
 # IP addresses and free-trial device records are never kept: clear any in older backups too
 for f in "$BACKUPS"/licences-*.db; do
@@ -237,22 +261,52 @@ done
 # Updates itself: every 15 minutes, if the code on GitHub has changed (or the web addresses' DNS has), install again
 install -m 0755 /dev/stdin "/usr/local/sbin/$SVC-update" <<'UPDATE'
 #!/bin/bash
+# Installs a new version of the licence server only when ZonoSoft has signed it: the "release" branch names a commit,
+# signed with ZonoSoft's release key (/etc/zonosoft-licence/release.pub). Someone able to change the GitHub repository
+# can't get code onto the server without that key, and can't roll it back to an older signed version either.
 set -euo pipefail
-SRC=/opt/zonosoft-licence/src
-LOG=/var/log/zonosoft-licence-update.log
+SRC="${ZONOSOFT_SRC:-/opt/zonosoft-licence/src}"
+LOG="${ZONOSOFT_LOG:-/var/log/zonosoft-licence-update.log}"
+PUB="${ZONOSOFT_RELEASE_PUB:-/etc/zonosoft-licence/release.pub}"
+INSTALL="${ZONOSOFT_INSTALL:-}"
+note() { echo "$(date -u +%FT%TZ) $*" >> "$LOG"; }
 git -C "$SRC" fetch -q origin main
+git -C "$SRC" fetch -q origin release 2>/dev/null || true
 CHANGED=0
-[ "$(git -C "$SRC" rev-parse HEAD)" != "$(git -C "$SRC" rev-parse origin/main)" ] && CHANGED=1
+TARGET=""
+if [ -f "$PUB" ] && git -C "$SRC" rev-parse -q --verify refs/remotes/origin/release >/dev/null; then
+  TXT=$(git -C "$SRC" show refs/remotes/origin/release:release.txt 2>/dev/null || true)
+  SIG=$(git -C "$SRC" show refs/remotes/origin/release:release.sig 2>/dev/null || true)
+  if [[ "$TXT" =~ ^zonosoft-licence-server\ ([0-9a-f]{40})$ ]]; then
+    WANT="${BASH_REMATCH[1]}"
+    T=$(mktemp -d)
+    printf '%s' "$SIG" | base64 -d > "$T/sig" 2>/dev/null || true
+    if printf '%s' "$TXT" | openssl dgst -sha256 -verify "$PUB" -signature "$T/sig" >/dev/null 2>&1; then TARGET="$WANT"
+    else note "!! The release on GitHub isn't signed by ZonoSoft: not installed"; fi
+    rm -rf "$T"
+  fi
+fi
+HEAD=$(git -C "$SRC" rev-parse HEAD)
+if [ -n "$TARGET" ] && [ "$TARGET" != "$HEAD" ]; then
+  git -C "$SRC" cat-file -e "$TARGET^{commit}" 2>/dev/null || git -C "$SRC" fetch -q origin "$TARGET" 2>/dev/null || true
+  if ! git -C "$SRC" cat-file -e "$TARGET^{commit}" 2>/dev/null; then note "!! Signed release $TARGET isn't on GitHub"
+  # Only forwards: an older signed version can't be put back
+  elif ! git -C "$SRC" merge-base --is-ancestor "$HEAD" "$TARGET"; then note "!! Signed release $TARGET is older than this server's code: not installed"
+  else
+    git -C "$SRC" reset -q --hard "$TARGET"
+    note "== Installing signed release $TARGET"
+    CHANGED=1
+  fi
+fi
 SERVER_IP=$(hostname -I | awk '{print $1}')
 for d in zonosoft.co.uk www.zonosoft.co.uk; do
-  if getent ahostsv4 "$d" | awk '{print $1}' | grep -qx "$SERVER_IP" && ! grep -q "^$d {" /etc/caddy/Caddyfile; then CHANGED=1; fi
+  if getent ahostsv4 "$d" | awk '{print $1}' | grep -qx "$SERVER_IP" && ! grep -q "^$d {" /etc/caddy/Caddyfile 2>/dev/null; then CHANGED=1; fi
 done
 if [ "$CHANGED" = 1 ]; then
-  git -C "$SRC" reset -q --hard origin/main
-  bash "$SRC/deploy/install.sh" >> "$LOG" 2>&1
+  ZONOSOFT_FROM_UPDATER=1 bash "${INSTALL:-$SRC/deploy/install.sh}" >> "$LOG" 2>&1
 fi
-# New app installers for the website
-bash "$SRC/deploy/import-downloads.sh" >> "$LOG" 2>&1 || true
+# New app installers for the website (only builds signed by ZonoSoft are imported)
+[ -n "$INSTALL" ] || bash "$SRC/deploy/import-downloads.sh" >> "$LOG" 2>&1 || true
 UPDATE
 cat > "/etc/systemd/system/$SVC-update.service" <<UNIT
 [Unit]

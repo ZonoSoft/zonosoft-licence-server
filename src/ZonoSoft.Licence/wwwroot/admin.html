@@ -85,6 +85,8 @@
         <button class="danger" id="bulkCancel" disabled>Cancel selected</button>
         <button id="bulkRelease" disabled>Deactivate devices</button>
         <button class="danger" id="bulkDelete" disabled>Delete selected</button></div>
+      <p><input id="licSearch" type="search" placeholder="Find a business, email or licence id" aria-label="Find a licence">
+        <button id="licPrev" disabled>Previous</button> <button id="licNext" disabled>Next</button> <span id="licPage" class="muted"></span></p>
       <div class="table-wrap"><table>
         <thead><tr><th><input type="checkbox" id="allLic" aria-label="Select all licences"></th><th>Business</th><th>Software</th><th>Plan</th><th>Team</th><th>Paid until</th><th>Status</th><th>Used on</th><th></th></tr></thead>
         <tbody id="rows"></tbody>
@@ -183,6 +185,13 @@ $("stripeSave").onclick = async () => {
   loadPayments();
 };
 
+let licPage = 0;
+document.addEventListener("DOMContentLoaded", () => {
+  $("licPrev").onclick = () => { licPage = Math.max(0, licPage - 1); load(); };
+  $("licNext").onclick = () => { licPage++; load(); };
+  let wait;
+  $("licSearch").oninput = () => { clearTimeout(wait); wait = setTimeout(() => { licPage = 0; load(); }, 300); };
+});
 async function load() {
   loadPayments().catch(() => {});
   loadVault().catch(() => {});
@@ -190,7 +199,11 @@ async function load() {
     const products = await api("/products");
     $("nProduct").innerHTML = products.map(p => `<option value="${esc(p.id)}" title="${esc(p.covers)}">${esc(p.name)}</option>`).join("");
   }
-  const list = await api("/licences");
+  const found = await api(`/licences?page=${licPage}&search=${encodeURIComponent($("licSearch").value.trim())}`);
+  const list = found.items;
+  $("licPage").textContent = found.total ? `${found.page * found.size + 1}–${found.page * found.size + list.length} of ${found.total}` : "";
+  $("licPrev").disabled = found.page === 0;
+  $("licNext").disabled = (found.page + 1) * found.size >= found.total;
   $("rows").innerHTML = list.map(l => {
     const status = l.status === "active" && l.expires && new Date(l.expires) < new Date(new Date().toDateString()) ? "expired" : l.status;
     const acts = l.activations.filter(a => !a.released);

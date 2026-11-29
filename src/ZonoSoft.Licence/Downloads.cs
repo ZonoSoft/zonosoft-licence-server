@@ -5,7 +5,9 @@ using System.Text.RegularExpressions;
 namespace ZonoSoft.Licence;
 
 /// <summary>One installer on the server.</summary>
-public sealed record DownloadFile(string Name, string Product, string Platform, string Version, long Bytes, string Sha256, DateTime UploadedUtc);
+/// <summary>One installer on the server. <paramref name="Signature"/> is ZonoSoft's release signature on its name and SHA-256 (empty when it has none).</summary>
+public sealed record DownloadFile(string Name, string Product, string Platform, string Version, long Bytes, string Sha256, DateTime UploadedUtc,
+    string Signature = "");
 
 /// <summary>
 /// The app installers people download from the website. ZonoSoft uploads them on the admin page; they're kept in the
@@ -46,7 +48,8 @@ public sealed partial class Downloads(string folder)
             if (Parse(name) is not { } p) continue;
             var info = new FileInfo(path);
             var sha = File.Exists(path + ".sha256") ? File.ReadAllText(path + ".sha256").Trim() : "";
-            list.Add(new DownloadFile(name, p.Product, p.Platform, p.Version, info.Length, sha, info.LastWriteTimeUtc));
+            var sig = File.Exists(path + ".sig") ? File.ReadAllText(path + ".sig").Trim() : "";
+            list.Add(new DownloadFile(name, p.Product, p.Platform, p.Version, info.Length, sha, info.LastWriteTimeUtc, sig));
         }
         return list.OrderByDescending(f => Version.Parse(f.Version)).ThenBy(f => f.Name, StringComparer.Ordinal).ToList();
     }
@@ -99,6 +102,7 @@ public sealed partial class Downloads(string folder)
         if (!ValidName(name) || !File.Exists(PathOf(name))) return false;
         File.Delete(PathOf(name));
         if (File.Exists(PathOf(name) + ".sha256")) File.Delete(PathOf(name) + ".sha256");
+        if (File.Exists(PathOf(name) + ".sig")) File.Delete(PathOf(name) + ".sig");
         return true;
     }
 

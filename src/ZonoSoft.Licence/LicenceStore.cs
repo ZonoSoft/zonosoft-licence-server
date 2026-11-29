@@ -13,14 +13,22 @@ public sealed record Activation(
     long Id, string LicenceId, string InstallId, string BusinessName, string DeviceName, string Platform, string AppVersion,
     DateTime FirstSeenUtc, DateTime LastSeenUtc, bool Released);
 
-/// <summary>Licences and where they're activated, in SQLite. Licence keys are kept only as a hash.</summary>
+/// <summary>
+/// Licences and where they're activated, in SQLite. Licence keys are kept only as a hash; business names and email
+/// addresses are encrypted (with the server's secret key, when given).
+/// </summary>
 public sealed class LicenceStore
 {
     private readonly string _connection;
+    private readonly Secrets? _secrets;
+
+    private string Enc(string text) => _secrets is null ? text : _secrets.Protect(text);
+    private string Dec(string stored) => _secrets is null ? stored : _secrets.UnprotectOrPlain(stored);
     private const string Alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";   // no 0/O, 1/I/L
 
-    public LicenceStore(string path)
+    public LicenceStore(string path, Secrets? secrets = null)
     {
+        _secrets = secrets;
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
         _connection = new SqliteConnectionStringBuilder { DataSource = path, Pooling = true }.ToString();
         using var c = Open();
@@ -90,6 +98,34 @@ public sealed class LicenceStore
 
         // v4: IP addresses are never kept. Clear any recorded before, and squeeze them out of the file.
         if (Exec(c, "UPDATE events SET ip = '' WHERE ip <> '';") > 0) Exec(c, "VACUUM;");
+
+        // v10: business names and email addresses encrypted
+        if (_secrets is not null && EncryptOlderRows(c) > 0) Exec(c, "VACUUM;");
+    }
+
+    private int EncryptOlderRows(SqliteConnection c)
+    {
+        var rows = new List<(string Table, string Key, string Column, string Value)>();
+        foreach (var (table, key, columns) in new[] { ("licences", "id", new[] { "business_name", "email" }), ("activations", "id", new[] { "business_name" }) })
+            foreach (var column in columns)
+            {
+                using var q = c.CreateCommand();
+                q.CommandText = $"SELECT {key}, {column} FROM {table} WHERE {column} <> '' AND {column} NOT LIKE 'e1:%';";
+                using var r = q.ExecuteReader();
+                while (r.Read()) rows.Add((table, Convert.ToString(r.GetValue(0), CultureInfo.InvariantCulture)!, column, r.GetString(1)));
+            }
+        using var tx = c.BeginTransaction();
+        foreach (var (table, key, column, value) in rows)
+        {
+            using var u = c.CreateCommand();
+            u.Transaction = tx;
+            u.CommandText = $"UPDATE {table} SET {column} = $v WHERE {(table == "licences" ? "id" : "CAST(id AS TEXT)")} = $k;";
+            u.Parameters.AddWithValue("$v", _secrets!.Protect(value));
+            u.Parameters.AddWithValue("$k", key);
+            u.ExecuteNonQuery();
+        }
+        tx.Commit();
+        return rows.Count;
     }
 
     /// <summary>"Windows PC", "Android device"… — what the portal shows instead of a computer's own name.</summary>
@@ -221,8 +257,8 @@ public sealed class LicenceStore
         cmd.Parameters.AddWithValue("$h", Hash(key));
         cmd.Parameters.AddWithValue("$pr", Products.Find(product)?.Id ?? Products.Default);
         cmd.Parameters.AddWithValue("$k", key[^5..]);
-        cmd.Parameters.AddWithValue("$b", businessName.Trim());
-        cmd.Parameters.AddWithValue("$e", email.Trim());
+        cmd.Parameters.AddWithValue("$b", Enc(businessName.Trim()));
+        cmd.Parameters.AddWithValue("$e", Enc(email.Trim()));
         cmd.Parameters.AddWithValue("$p", plan);
         cmd.Parameters.AddWithValue("$s", teamSeats);
         cmd.Parameters.AddWithValue("$x", expires is { } d ? d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : DBNull.Value);
@@ -276,8 +312,8 @@ public sealed class LicenceStore
         using var r = cmd.ExecuteReader();
         var list = new List<Licence>();
         while (r.Read())
-            list.Add(new Licence(r.GetString(r.GetOrdinal("id")), r.GetString(r.GetOrdinal("key_hint")), r.GetString(r.GetOrdinal("business_name")),
-                r.GetString(r.GetOrdinal("email")), r.GetString(r.GetOrdinal("plan")), r.GetInt32(r.GetOrdinal("team_seats")),
+            list.Add(new Licence(r.GetString(r.GetOrdinal("id")), r.GetString(r.GetOrdinal("key_hint")), Dec(r.GetString(r.GetOrdinal("business_name"))),
+                Dec(r.GetString(r.GetOrdinal("email"))), r.GetString(r.GetOrdinal("plan")), r.GetInt32(r.GetOrdinal("team_seats")),
                 r.IsDBNull(r.GetOrdinal("expires")) ? null : DateOnly.ParseExact(r.GetString(r.GetOrdinal("expires")), "yyyy-MM-dd", CultureInfo.InvariantCulture),
                 r.GetInt32(r.GetOrdinal("max_activations")), r.GetString(r.GetOrdinal("status")), r.GetString(r.GetOrdinal("notes")),
                 DateTime.Parse(r.GetString(r.GetOrdinal("created")), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
@@ -297,8 +333,8 @@ public sealed class LicenceStore
             sets.Add($"{col} = ${col}");
             cmd.Parameters.AddWithValue("$" + col, value ?? DBNull.Value);
         }
-        if (businessName is not null) Set("business_name", businessName.Trim());
-        if (email is not null) Set("email", email.Trim());
+        if (businessName is not null) Set("business_name", Enc(businessName.Trim()));
+        if (email is not null) Set("email", Enc(email.Trim()));
         if (plan is not null) Set("plan", plan);
         if (teamSeats is not null) Set("team_seats", teamSeats);
         if (expires is { } d) Set("expires", d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
@@ -415,14 +451,16 @@ public sealed class LicenceStore
         using var r = cmd.ExecuteReader();
         var list = new List<Activation>();
         while (r.Read())
-            list.Add(new Activation(r.GetInt64(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetString(5), r.GetString(6),
+            list.Add(new Activation(r.GetInt64(0), r.GetString(1), r.GetString(2), Dec(r.GetString(3)), r.GetString(4), r.GetString(5), r.GetString(6),
                 DateTime.Parse(r.GetString(7), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
                 DateTime.Parse(r.GetString(8), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind), r.GetInt64(9) != 0));
         return list;
     }
 
     /// <summary>Records (or refreshes) an activation for an install. False when the licence has no free activations.</summary>
-    public bool Activate(Licence licence, string installId, string businessName, string deviceName, string platform, string appVersion)
+    /// <param name="refreshOnly">A licence check: only an existing activation is updated (one deactivated meanwhile isn't brought back).</param>
+    public bool Activate(Licence licence, string installId, string businessName, string deviceName, string platform, string appVersion,
+        bool refreshOnly = false)
     {
         deviceName = DeviceLabel(platform);   // never the computer's own name (older apps still send it)
         using var c = Open();
@@ -460,7 +498,7 @@ public sealed class LicenceStore
         }
         else
         {
-            if (count >= licence.MaxActivations) return false;
+            if (refreshOnly || count >= licence.MaxActivations) return false;
             cmd.CommandText = """
                 INSERT INTO activations(licence_id, install_id, business_name, device_name, platform, app_version, first_seen, last_seen, released)
                 VALUES ($l,$i,$b,$d,$p,$v,$t,$t,0);
@@ -469,7 +507,7 @@ public sealed class LicenceStore
             cmd.Parameters.AddWithValue("$i", installId);
         }
         cmd.Parameters.AddWithValue("$t", Now());
-        cmd.Parameters.AddWithValue("$b", businessName);
+        cmd.Parameters.AddWithValue("$b", Enc(businessName));
         cmd.Parameters.AddWithValue("$d", deviceName);
         cmd.Parameters.AddWithValue("$p", platform);
         cmd.Parameters.AddWithValue("$v", appVersion);

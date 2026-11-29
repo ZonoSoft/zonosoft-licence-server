@@ -39,10 +39,14 @@ public sealed class Secrets
         return "e1:" + Convert.ToBase64String([.. nonce, .. cipher, .. tag]);
     }
 
+    /// <summary>
+    /// The text from <see cref="Protect"/>. Anything not encrypted is refused (a value written into the database
+    /// directly, without the key, must not be treated as genuine).
+    /// </summary>
     public string Unprotect(string? stored)
     {
         if (string.IsNullOrEmpty(stored)) return "";
-        if (!stored.StartsWith("e1:", StringComparison.Ordinal)) return stored;
+        if (!stored.StartsWith("e1:", StringComparison.Ordinal)) throw new CryptographicException("That value isn't encrypted.");
         var all = Convert.FromBase64String(stored[3..]);
         var nonce = all[..12];
         var tag = all[^16..];
@@ -53,13 +57,21 @@ public sealed class Secrets
         return Encoding.UTF8.GetString(plain);
     }
 
+    /// <summary>For moving older unencrypted values: the text as it is when it isn't encrypted yet.</summary>
+    public string UnprotectOrPlain(string? stored) =>
+        stored is not null && stored.Length > 0 && !stored.StartsWith("e1:", StringComparison.Ordinal) ? stored : Unprotect(stored);
+
     /// <summary>A stable, keyed hash for looking something up without storing it readable (case and spaces ignored).</summary>
     public string Lookup(string text) =>
         Convert.ToHexString(HMACSHA256.HashData(_lookup, Encoding.UTF8.GetBytes(text.Trim().ToLowerInvariant())));
 
     // ---------- Passwords ----------
 
-    private const int Iterations = 210_000;
+    /// <summary>PBKDF2-SHA256 rounds for new passwords (OWASP's advice); older ones are hashed again at sign-in.</summary>
+    private const int Iterations = 600_000;
+
+    public static bool NeedsRehash(string stored) =>
+        stored.Split('$') is [_, var n, _, _] && int.TryParse(n, out var rounds) && rounds < Iterations;
 
     // Password hashing is deliberately slow. Only this many run at once, so a flood of logins or sign-ups leaves a CPU
     // free for licence checks instead of using all of them.

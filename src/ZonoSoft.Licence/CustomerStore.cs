@@ -58,6 +58,23 @@ public sealed class CustomerStore
             trials.CommandText = "VACUUM;";
             trials.ExecuteNonQuery();
         }
+        // Details are always stored encrypted; anything written before that was, is encrypted now (reading refuses plain text)
+        var plain = new List<(string Id, string Column, string Value)>();
+        foreach (var column in new[] { "username", "business_name", "contact_name", "email", "phone" })
+        {
+            using var q = c.CreateCommand();
+            q.CommandText = $"SELECT id, {column} FROM accounts WHERE {column} <> '' AND {column} NOT LIKE 'e1:%';";
+            using var r = q.ExecuteReader();
+            while (r.Read()) plain.Add((r.GetString(0), column, r.GetString(1)));
+        }
+        foreach (var (id, column, value) in plain)
+        {
+            using var u = c.CreateCommand();
+            u.CommandText = $"UPDATE accounts SET {column} = $v WHERE id = $id;";
+            u.Parameters.AddWithValue("$v", _secrets.Protect(value));
+            u.Parameters.AddWithValue("$id", id);
+            u.ExecuteNonQuery();
+        }
     }
 
     private SqliteConnection Open()
@@ -147,8 +164,8 @@ public sealed class CustomerStore
             ? Command(c, "UPDATE accounts SET failed_logins = 0, locked_until = NULL, last_login = $t WHERE id = $id;", ("$t", Iso(DateTime.UtcNow)), ("$id", id))
             : Command(c, """
                 UPDATE accounts SET
-                    locked_until = CASE WHEN failed_logins + 1 >= 8 THEN $l ELSE locked_until END,
-                    failed_logins = CASE WHEN failed_logins + 1 >= 8 THEN 0 ELSE failed_logins + 1 END
+                    locked_until = CASE WHEN failed_logins + 1 >= 50 THEN $l ELSE locked_until END,
+                    failed_logins = CASE WHEN failed_logins + 1 >= 50 THEN 0 ELSE failed_logins + 1 END
                 WHERE id = $id;
                 """, ("$l", Iso(DateTime.UtcNow.AddMinutes(15))), ("$id", id));
         cmd.ExecuteNonQuery();

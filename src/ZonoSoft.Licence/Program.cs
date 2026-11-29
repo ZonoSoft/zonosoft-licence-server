@@ -21,10 +21,10 @@ builder.WebHost.UseUrls(Environment.GetEnvironmentVariable("ZONOSOFT_URLS") ?? "
 builder.WebHost.ConfigureKestrel(k => k.Limits.MaxRequestBodySize = 64 * 1024);
 
 builder.Services.AddSingleton(TimeProvider.System);
-builder.Services.AddSingleton(_ => new LicenceStore(Path.Combine(dataDir, "licences.db")));
+builder.Services.AddSingleton(_ => new Secrets(Path.Combine(dataDir, "secret.key")));
+builder.Services.AddSingleton(sp => new LicenceStore(Path.Combine(dataDir, "licences.db"), sp.GetRequiredService<Secrets>()));
 builder.Services.AddSingleton(_ => new TokenSigner(Path.Combine(dataDir, "signing-key.pem")));
 builder.Services.AddSingleton<LicenceService>();
-builder.Services.AddSingleton(_ => new Secrets(Path.Combine(dataDir, "secret.key")));
 builder.Services.AddSingleton(sp => new CustomerStore(Path.Combine(dataDir, "licences.db"), sp.GetRequiredService<Secrets>()));
 builder.Services.AddSingleton(sp => new Payments(dataDir, Path.Combine(dataDir, "licences.db"), sp.GetRequiredService<Secrets>(),
     sp.GetRequiredService<LicenceStore>(), sp.GetRequiredService<CustomerStore>()));
@@ -42,17 +42,17 @@ builder.Services.Configure<ForwardedHeadersOptions>(o =>
 builder.Services.AddRateLimiter(o =>
 {
     o.RejectionStatusCode = 429;
-    o.AddPolicy("activate", c => RateLimitPartition.GetFixedWindowLimiter(c.Connection.RemoteIpAddress?.ToString() ?? "?",
+    o.AddPolicy("activate", c => RateLimitPartition.GetFixedWindowLimiter(ClientKey.Of(c),
         _ => new FixedWindowRateLimiterOptions { PermitLimit = 10, Window = TimeSpan.FromMinutes(1) }));
-    o.AddPolicy("refresh", c => RateLimitPartition.GetFixedWindowLimiter(c.Connection.RemoteIpAddress?.ToString() ?? "?",
+    o.AddPolicy("refresh", c => RateLimitPartition.GetFixedWindowLimiter(ClientKey.Of(c),
         _ => new FixedWindowRateLimiterOptions { PermitLimit = 60, Window = TimeSpan.FromMinutes(1) }));
-    o.AddPolicy("hello", c => RateLimitPartition.GetFixedWindowLimiter(c.Connection.RemoteIpAddress?.ToString() ?? "?",
+    o.AddPolicy("hello", c => RateLimitPartition.GetFixedWindowLimiter(ClientKey.Of(c),
         _ => new FixedWindowRateLimiterOptions { PermitLimit = 30, Window = TimeSpan.FromMinutes(1) }));
-    o.AddPolicy("register", c => RateLimitPartition.GetFixedWindowLimiter(c.Connection.RemoteIpAddress?.ToString() ?? "?",
+    o.AddPolicy("register", c => RateLimitPartition.GetFixedWindowLimiter(ClientKey.Of(c),
         _ => new FixedWindowRateLimiterOptions { PermitLimit = 5, Window = TimeSpan.FromMinutes(1) }));
-    o.AddPolicy("login", c => RateLimitPartition.GetFixedWindowLimiter(c.Connection.RemoteIpAddress?.ToString() ?? "?",
+    o.AddPolicy("login", c => RateLimitPartition.GetFixedWindowLimiter(ClientKey.Of(c),
         _ => new FixedWindowRateLimiterOptions { PermitLimit = 10, Window = TimeSpan.FromMinutes(1) }));
-    o.AddPolicy("admin", c => RateLimitPartition.GetFixedWindowLimiter(c.Connection.RemoteIpAddress?.ToString() ?? "?",
+    o.AddPolicy("admin", c => RateLimitPartition.GetFixedWindowLimiter(ClientKey.Of(c),
         _ => new FixedWindowRateLimiterOptions { PermitLimit = 120, Window = TimeSpan.FromMinutes(1) }));
 });
 
@@ -75,6 +75,9 @@ if (!File.Exists(adminKeyFile))
     if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(adminKeyFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
 }
 var adminHash = SHA256.HashData(Encoding.UTF8.GetBytes(File.ReadAllText(adminKeyFile).Trim()));
+// The admin page and API only answer these addresses, when set (ZONOSOFT_ADMIN_IPS: addresses or ranges such as
+// 203.0.113.7, 2001:db8::/48, comma separated); everyone else gets "not found"
+var adminAllowed = AdminAllowList.Parse(Environment.GetEnvironmentVariable("ZONOSOFT_ADMIN_IPS"));
 bool IsAdmin(HttpContext c)
 {
     var header = c.Request.Headers.Authorization.ToString();
@@ -134,7 +137,13 @@ app.MapPost("/api/v1/update", (UpdateRequest r, Downloads d, LicenceStore licenc
     // ZonoSoft HR asks as "hr" or "hr-team"; apps from before the rename ask as "workforce" or "team"
     var product = r.Product?.ToLowerInvariant() is "team" or "hr-team" ? "hr-team" : "hr";
     // ZonoSoft HR needs its licence or demo key; the free ZonoSoft HR Team app (which has no key of its own) is always answered
-    var licensed = licensing.Read(r.Token) is { } t && (string?)t["lid"] is { } lid && licences.Get(lid) is { Status: not "revoked" };
+    // A licence in use on this business, not cancelled, expired or deactivated, and a token still in date
+    var now = DateTime.UtcNow;
+    var licensed = licensing.Read(r.Token) is { } t && (string?)t["lid"] is { } lid && (string?)t["iid"] is { } iid
+        && DateTime.TryParse((string?)t["until"], CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var until)
+        && until > now
+        && licences.Get(lid) is { Status: "active" } l && (l.Expires is not { } ends || LicenceService.UkToday(now) <= ends)
+        && licences.IsActive(lid, iid);
     if (!licensed && product != "hr-team")
         return Results.Json(new { ok = false, message = "Updates need a licence or demo key." }, statusCode: 403);
     var platform = (r.Platform ?? "").ToLowerInvariant();
@@ -142,7 +151,9 @@ app.MapPost("/api/v1/update", (UpdateRequest r, Downloads d, LicenceStore licenc
     if (ext is null || !Version.TryParse(r.AppVersion, out var current)) return Results.Json(new { ok = true, update = false });
     var latest = d.All()
         .Where(f => f.Product == product && f.Platform.Equals(platform, StringComparison.OrdinalIgnoreCase)
-                    && f.Name.EndsWith(ext, StringComparison.OrdinalIgnoreCase) && f.Sha256.Length == 64)
+                    && f.Name.EndsWith(ext, StringComparison.OrdinalIgnoreCase) && f.Sha256.Length == 64
+                    // Only builds with ZonoSoft's release signature (the apps check it themselves before installing)
+                    && f.Signature.Length > 0)
         .OrderByDescending(f => Version.Parse(f.Version)).FirstOrDefault();
     if (latest is null || Version.Parse(latest.Version) <= current) return Results.Json(new { ok = true, update = false });
     var ticket = signer.Sign(System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, object>
@@ -150,7 +161,8 @@ app.MapPost("/api/v1/update", (UpdateRequest r, Downloads d, LicenceStore licenc
         ["typ"] = "update", ["name"] = latest.Name, ["ver"] = latest.Version, ["sha"] = latest.Sha256, ["bytes"] = latest.Bytes,
         ["mid"] = mid, ["exp"] = DateTime.UtcNow.AddHours(1).ToString("O", System.Globalization.CultureInfo.InvariantCulture)
     }));
-    return Results.Json(new { ok = true, update = true, version = latest.Version, name = latest.Name, bytes = latest.Bytes, sha256 = latest.Sha256, ticket });
+    return Results.Json(new { ok = true, update = true, version = latest.Version, name = latest.Name, bytes = latest.Bytes, sha256 = latest.Sha256, ticket,
+                              releaseSignature = latest.Signature });
 }).RequireRateLimiting("hello");
 
 app.MapGet("/api/v1/update/file", (string t, Downloads d, TokenSigner signer, HttpContext c) =>
@@ -197,9 +209,9 @@ app.MapGet("/portal", (HttpContext c) =>
 });
 
 var portal = app.MapGroup("/api/portal");
-portal.MapPost("/login", (LoginRequest r, CustomerService svc, CustomerStore store, HttpContext c) =>
+portal.MapPost("/login", async (LoginRequest r, CustomerService svc, CustomerStore store, HttpContext c) =>
 {
-    var (accountId, problem) = svc.Login(r);
+    var (accountId, problem) = await svc.LoginAsync(r, ClientKey.Of(c));
     if (accountId is null) return Results.Json(new { ok = false, message = problem }, statusCode: 401);
     c.Response.Cookies.Append(CookieName(c), store.StartSession(accountId), new CookieOptions
     {
@@ -242,10 +254,10 @@ mine.MapPost("/details", (DetailsRequest r, CustomerService svc, HttpContext c) 
     svc.UpdateDetails((string)c.Items["account"]!, r) is { } problem
         ? Results.Json(new { ok = false, message = problem }, statusCode: 400)
         : Results.Json(new { ok = true, message = "Details saved." }));
-mine.MapPost("/password", (PasswordRequest r, CustomerService svc, CustomerStore store, HttpContext c) =>
+mine.MapPost("/password", async (PasswordRequest r, CustomerService svc, CustomerStore store, HttpContext c) =>
 {
     var id = (string)c.Items["account"]!;
-    if (svc.ChangePassword(id, r) is { } problem) return Results.Json(new { ok = false, message = problem }, statusCode: 400);
+    if (await svc.ChangePasswordAsync(id, r) is { } problem) return Results.Json(new { ok = false, message = problem }, statusCode: 400);
     c.Response.Cookies.Append(CookieName(c), store.StartSession(id), new CookieOptions
     {
         HttpOnly = true, Secure = c.Request.IsHttps, SameSite = SameSiteMode.Strict, Path = "/", MaxAge = TimeSpan.FromHours(12)
@@ -282,11 +294,18 @@ app.MapPost("/api/stripe/webhook", async (HttpContext c, Payments pay) =>
 
 // ---------- Admin (ZonoSoft only) ----------
 
-app.MapGet("/admin", () => Results.Content(Page("admin.html"), "text/html; charset=utf-8"));
+app.MapGet("/admin", (HttpContext c) =>
+{
+    if (!adminAllowed.Allows(c.Connection.RemoteIpAddress)) return Results.NotFound();
+    c.Response.Headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; form-action 'self'; base-uri 'none'";
+    c.Response.Headers["X-Frame-Options"] = "DENY";
+    return Results.Content(Page("admin.html"), "text/html; charset=utf-8");
+});
 
 var admin = app.MapGroup("/api/admin").RequireRateLimiting("admin");
 admin.AddEndpointFilter(async (ctx, next) =>
 {
+    if (!adminAllowed.Allows(ctx.HttpContext.Connection.RemoteIpAddress)) return Results.NotFound();
     if (IsAdmin(ctx.HttpContext)) return await next(ctx);
     ctx.HttpContext.RequestServices.GetRequiredService<LicenceStore>().Log(null, "admin-denied", ctx.HttpContext.Request.Path);
     await Task.Delay(500);
@@ -302,7 +321,16 @@ object Describe(LicenceStore s, Licence l) => new
     Activations = s.Activations(l.Id).Select(a => new { a.Id, a.InstallId, a.BusinessName, a.DeviceName, a.Platform, a.AppVersion, a.FirstSeenUtc, a.LastSeenUtc, a.Released })
 };
 
-admin.MapGet("/licences", (LicenceStore s) => Results.Json(s.All().Select(l => Describe(s, l))));
+// A page of 100 at a time (names and emails are encrypted, so finding one is done here rather than in the database)
+admin.MapGet("/licences", (LicenceStore s, int? page, string? search) =>
+{
+    const int size = 100;
+    var q = (search ?? "").Trim();
+    var all = s.All().Where(l => q.Length == 0 || l.BusinessName.Contains(q, StringComparison.OrdinalIgnoreCase)
+                                 || l.Email.Contains(q, StringComparison.OrdinalIgnoreCase) || l.Id.Contains(q, StringComparison.OrdinalIgnoreCase)).ToList();
+    var p = Math.Max(0, page ?? 0);
+    return Results.Json(new { items = all.Skip(p * size).Take(size).Select(l => Describe(s, l)), total = all.Count, page = p, size });
+});
 admin.MapGet("/events", (LicenceStore s) => Results.Json(s.Events().Select(e => new { e.At, e.LicenceId, e.What, e.Detail })));
 
 admin.MapGet("/products", () => Results.Json(Products.All));
@@ -451,3 +479,46 @@ public sealed record LicenceChange(string? BusinessName, string? Email, string? 
 public partial class Program;
 
 public sealed record UpdateRequest(string? MachineId, string? Product, string? Platform, string? AppVersion, string? Token = null);
+
+/// <summary>The rate limits' key for a visitor: their address, or for IPv6 their /64 (one home or phone network has a whole /64).</summary>
+internal static class ClientKey
+{
+    public static string Of(HttpContext c) => Of(c.Connection.RemoteIpAddress);
+
+    public static string Of(IPAddress? ip)
+    {
+        if (ip is null) return "?";
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        if (ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6) return ip.ToString();
+        var b = ip.GetAddressBytes();
+        Array.Clear(b, 8, 8);
+        return new IPAddress(b) + "/64";
+    }
+}
+
+/// <summary>Addresses allowed to use the admin page (none set: everyone, with the admin key).</summary>
+internal sealed class AdminAllowList(List<(IPAddress Network, int Bits)> ranges)
+{
+    public static AdminAllowList Parse(string? text) => new((text ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .Select(part => part.Split('/') is [var a, var n] && IPAddress.TryParse(a, out var ip) && int.TryParse(n, out var bits) ? (ip, bits)
+            : IPAddress.TryParse(part, out var single) ? (single, single.GetAddressBytes().Length * 8) : (IPAddress.None, -1))
+        .Where(r => r.Item2 >= 0).ToList());
+
+    public bool Allows(IPAddress? ip)
+    {
+        if (ranges.Count == 0) return true;
+        if (ip is null) return false;
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        var b = ip.GetAddressBytes();
+        foreach (var (net, bits) in ranges)
+        {
+            var nb = net.GetAddressBytes();
+            if (nb.Length != b.Length) continue;
+            var full = bits / 8;
+            if (!b.AsSpan(0, full).SequenceEqual(nb.AsSpan(0, full))) continue;
+            var rest = bits % 8;
+            if (rest == 0 || (b[full] >> (8 - rest)) == (nb[full] >> (8 - rest))) return true;
+        }
+        return false;
+    }
+}

@@ -23,8 +23,9 @@ public sealed class Retention(LicenceStore licences, CustomerStore customers, IL
                 var gone = licences.Prune(now) + customers.PruneSessions(now);
                 if (gone > 0) log.LogInformation("Retention: deleted {Count} old records", gone);
             }
-            catch (Exception e) when (e is Microsoft.Data.Sqlite.SqliteException or IOException)
+            catch (Exception e) when (e is not OperationCanceledException)
             {
+                // Whatever went wrong, the clean-up runs again tomorrow (one bad record mustn't stop it for good)
                 log.LogWarning(e, "Retention clean-up failed; will try again tomorrow");
             }
             await Task.Delay(TimeSpan.FromHours(24), stop);

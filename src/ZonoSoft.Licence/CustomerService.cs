@@ -162,7 +162,8 @@ public sealed class CustomerService(CustomerStore customers, LicenceStore licenc
             return (400, new { ok = false, message = "Choose a username of at least 3 characters, without spaces (your email address works)." }, null);
         if (CheckPassword(username, password) is { } weak) return (400, new { ok = false, message = weak }, null);
         if (customers.UsernameTaken(username))
-            return (409, new { ok = false, message = "That username already has an account. Sign in instead, or choose another username." }, null);
+            // The same answer whoever has the username, so the sign-up page can't be used to find out who's a customer
+            return (409, new { ok = false, message = "That username can't be used. If you already have an account, sign in; otherwise choose another username." }, null);
         var account = customers.CreateAccount(username, password, business, contact, email, "", "");
         licences.Log(null, "account created", account.Id + " (website)");
         return (200, new { ok = true }, account.Id);
@@ -170,21 +171,40 @@ public sealed class CustomerService(CustomerStore customers, LicenceStore licenc
 
     // ---------- Portal ----------
 
-    public (string? AccountId, string? Problem) Login(LoginRequest r)
+    private const string WrongLogin = "That username or password isn't right.";
+
+    /// <summary>
+    /// Signs in. Wrong passwords lock that username for 15 minutes, but only from the address they came from (so
+    /// someone else can't lock a customer out by typing their username); after many wrong passwords from all addresses
+    /// it's locked everywhere. Each wrong try from an address makes the next answer to it slower.
+    /// </summary>
+    public async Task<(string? AccountId, string? Problem)> LoginAsync(LoginRequest r, string from)
     {
         var username = Clip(r.Username, 120);
         var password = r.Password ?? "";
+        await Task.Delay(Attempts.Delay(from));
+        if (Attempts.Blocked(from, username))
+            return (null, "Too many wrong passwords. Try again in 15 minutes.");
         var account = username.Length == 0 ? null : customers.FindByUsername(username);
         if (account is null)
         {
             Secrets.SpendPasswordTime(password);
-            return (null, "That username or password isn't right.");
+            Attempts.Failed(from, username);
+            return (null, WrongLogin);
         }
         if (account.LockedUntilUtc is { } until && until > DateTime.UtcNow)
             return (null, "Too many wrong passwords. Try again in 15 minutes.");
         var ok = Secrets.CheckPassword(password, account.PasswordHash);
-        customers.LoginResult(account.Id, ok);   // counts wrong passwords for the 15-minute lock; sign-ins aren't logged
-        return ok ? (account.Id, null) : (null, "That username or password isn't right.");
+        customers.LoginResult(account.Id, ok);   // counts wrong passwords for the account-wide lock; sign-ins aren't logged
+        if (!ok)
+        {
+            Attempts.Failed(from, username);
+            return (null, WrongLogin);
+        }
+        Attempts.Succeeded(from, username);
+        // Older passwords were hashed with fewer rounds: hashed again now, at today's strength
+        if (Secrets.NeedsRehash(account.PasswordHash)) customers.SetPassword(account.Id, password);
+        return (account.Id, null);
     }
 
     public object Me(string accountId)
@@ -207,7 +227,7 @@ public sealed class CustomerService(CustomerStore customers, LicenceStore licenc
                 l.Plan,
                 l.TeamSeats,
                 paidUntil = l.Expires?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
-                status = l.Status == "active" && l.Expires is { } e && DateOnly.FromDateTime(DateTime.UtcNow) > e ? "expired" : l.Status,
+                status = l.Status == "active" && l.Expires is { } e && LicenceService.UkToday(DateTime.UtcNow) > e ? "expired" : l.Status,
                 price = Price(l.Plan, l.TeamSeats),
                 usedOn = licences.Activations(l.Id, includeReleased: false).Select(x => new { x.BusinessName, x.DeviceName, x.Platform, x.AppVersion, x.LastSeenUtc })
             })
@@ -227,7 +247,7 @@ public sealed class CustomerService(CustomerStore customers, LicenceStore licenc
             var chosen = mine.FirstOrDefault(l => l.Id == id);
             if (chosen is null) return (null, "That licence isn't on your account.");
             if (chosen.Status == "revoked") return (null, "That licence was cancelled. Email ZonoSoft@outlook.com.");
-            if (payments.HasSubscription(chosen.Id) && chosen.Status == "active" && chosen.Expires is { } e && e >= DateOnly.FromDateTime(DateTime.UtcNow))
+            if (payments.HasSubscription(chosen.Id) && chosen.Status == "active" && chosen.Expires is { } e && e >= LicenceService.UkToday(DateTime.UtcNow))
                 return (null, "This licence is already paid by card. Use \"Manage payments\" to change the card or see invoices.");
             return (chosen, null);
         }
@@ -256,12 +276,77 @@ public sealed class CustomerService(CustomerStore customers, LicenceStore licenc
         return null;
     }
 
-    public string? ChangePassword(string accountId, PasswordRequest r)
+    /// <summary>Changing the password needs the current one; wrong tries count towards the same lock as signing in.</summary>
+    public async Task<string?> ChangePasswordAsync(string accountId, PasswordRequest r)
     {
         var a = customers.GetAccount(accountId)!;
-        if (!Secrets.CheckPassword(r.Current ?? "", a.PasswordHash)) return "The current password isn't right.";
+        var key = "account:" + accountId;
+        await Task.Delay(Attempts.Delay(key));
+        if (Attempts.Blocked(key, a.Username) || (a.LockedUntilUtc is { } until && until > DateTime.UtcNow))
+            return "Too many wrong passwords. Try again in 15 minutes.";
+        if (!Secrets.CheckPassword(r.Current ?? "", a.PasswordHash))
+        {
+            Attempts.Failed(key, a.Username);
+            customers.LoginResult(accountId, false);
+            return "The current password isn't right.";
+        }
+        Attempts.Succeeded(key, a.Username);
         if (CheckPassword(a.Username, r.New ?? "") is { } weak) return weak;
         customers.SetPassword(accountId, r.New!);
         return null;
+    }
+}
+
+/// <summary>
+/// Wrong portal passwords, kept in memory: per address and username (15-minute lock after 5), and per address overall
+/// (each wrong try adds a delay, up to 5 seconds; 30 in 15 minutes blocks the address for 15 minutes).
+/// </summary>
+internal static class Attempts
+{
+    private static readonly object Gate = new();
+    private static readonly Dictionary<string, (int Count, DateTime First, DateTime? Until)> ByKey = [];
+    private static readonly TimeSpan Window = TimeSpan.FromMinutes(15);
+
+    private static (int Count, DateTime First, DateTime? Until) Get(string key, DateTime now)
+    {
+        if (ByKey.TryGetValue(key, out var v) && now - v.First < Window) return v;
+        if (v.Until is { } u && u > now) return v;
+        return (0, now, null);
+    }
+
+    public static bool Blocked(string from, string username)
+    {
+        var now = DateTime.UtcNow;
+        lock (Gate)
+            return Get("ip:" + from, now).Until > now || Get($"user:{from}|{username.ToLowerInvariant()}", now).Until > now;
+    }
+
+    public static TimeSpan Delay(string from)
+    {
+        lock (Gate) return TimeSpan.FromMilliseconds(Math.Min(5000, Get("ip:" + from, DateTime.UtcNow).Count * 250));
+    }
+
+    public static void Failed(string from, string username)
+    {
+        var now = DateTime.UtcNow;
+        lock (Gate)
+        {
+            if (ByKey.Count > 100_000) ByKey.Clear();   // a flood of addresses can't use up the memory
+            Bump("ip:" + from, 30, now);
+            Bump($"user:{from}|{username.ToLowerInvariant()}", 5, now);
+        }
+    }
+
+    public static void Succeeded(string from, string username)
+    {
+        lock (Gate) ByKey.Remove($"user:{from}|{username.ToLowerInvariant()}");
+    }
+
+    private static void Bump(string key, int limit, DateTime now)
+    {
+        var v = Get(key, now);
+        v.Count++;
+        if (v.Count >= limit) v = (0, now, now + Window);
+        ByKey[key] = v;
     }
 }

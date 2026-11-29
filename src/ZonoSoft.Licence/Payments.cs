@@ -110,9 +110,9 @@ public sealed class Payments
             using var doc = JsonDocument.Parse(File.ReadAllText(_configPath));
             var r = doc.RootElement;
             string? S(string n) => r.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
-            var key = _secrets.Unprotect(S("secretKey"));
+            var key = _secrets.UnprotectOrPlain(S("secretKey"));
             if (string.IsNullOrEmpty(key)) return null;
-            var hook = S("webhookSecret") is { Length: > 0 } h ? _secrets.Unprotect(h) : null;
+            var hook = S("webhookSecret") is { Length: > 0 } h ? _secrets.UnprotectOrPlain(h) : null;
             return new Config(key, S("webhookId"), hook, S("account") ?? "", r.TryGetProperty("liveMode", out var l) && l.GetBoolean());
         }
         catch (Exception e) when (e is JsonException or CryptographicException or FormatException or IOException)
@@ -384,7 +384,7 @@ public sealed class Payments
             if (end is { } e) until = DateOnly.FromDateTime(DateTimeOffset.FromUnixTimeSeconds(e).UtcDateTime).AddDays(1);
         }
         var licence = _licences.Get(licenceId)!;
-        until ??= DateOnly.FromDateTime(DateTime.UtcNow).AddMonths(licence.Plan == "yearly" ? 12 : 1).AddDays(1);
+        until ??= LicenceService.UkToday(DateTime.UtcNow).AddMonths(licence.Plan == "yearly" ? 12 : 1).AddDays(1);
         if (licence.Expires is { } current && current > until) until = current;   // never shorten
         _licences.Update(licenceId, null, null, null, null, until, false, null, licence.Status == "revoked" ? null : "active", null);
         _licences.Log(licenceId, "paid", $"{what} · paid until {until.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)}");

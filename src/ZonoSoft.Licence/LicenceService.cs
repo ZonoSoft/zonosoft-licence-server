@@ -132,10 +132,11 @@ public sealed class LicenceService(LicenceStore store, TokenSigner signer, TimeP
             return new(404, null, "unknown_licence", "This licence has been cancelled. Contact ZonoSoft.");
         if (licence is null || iid is null) return new(404, null, "unknown_licence", "This licence no longer exists. Enter a licence key.");
         if (licence.Status == "pending") return new(402, null, "awaiting_payment", "This licence is waiting for payment.");
-        if (!store.IsActive(licence.Id, iid))
-            return new(409, null, "released", "This licence was deactivated for this business. Enter the licence key again.");
         var business = (string?)payload["bus"] ?? "";
-        store.Activate(licence, iid, business, "", "", Clip(r.AppVersion, 20));   // updates "last seen"
+        // Updates "last seen", in the same step as checking the activation is still there (a deactivation at the same
+        // moment can't be undone by this check)
+        if (!store.Activate(licence, iid, business, "", "", Clip(r.AppVersion, 20), refreshOnly: true))
+            return new(409, null, "released", "This licence was deactivated for this business. Enter the licence key again.");
         return new(200, Token(licence, iid, business, r.Nonce, r.AppVersion), null, null);
     }
 
