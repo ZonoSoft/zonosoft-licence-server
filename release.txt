@@ -1,1 +1,1 @@
-zonosoft-licence-server 9a32fe3dfbbb6658f2458ba1bbeef9ba271d07c2
+zonosoft-licence-server c8ffdadc16163a05afef33245c9af69bd83f6135
