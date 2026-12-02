@@ -20,7 +20,7 @@ public sealed record BuyRequest(string? LicenceId, string? Plan, int? TeamSeats,
 /// <summary>The terms customers agree to (the date on zonosoft.co.uk/terms).</summary>
 public static class Terms
 {
-    public const string Version = "4 November 2026";
+    public const string Version = "2 December 2026";
 }
 public sealed record StripeKeyRequest(string? SecretKey);
 
@@ -32,12 +32,43 @@ public sealed class CustomerService(CustomerStore customers, LicenceStore licenc
 {
     public const int IncludedTeamMembers = 5;
 
-    public static decimal Price(string plan, int seats) => plan switch
+    /// <summary>Team members after the first 50 cost less (£1.50 a month or £15 a year each, from 2 December 2026).</summary>
+    public const int VolumeFrom = 50;
+    public const int TrialDays = 30;
+    public const int TrialTeamMembers = 50;
+
+    public static decimal Price(string plan, int seats)
     {
-        "yearly" => 120m + 20m * Math.Max(0, seats - IncludedTeamMembers),
-        "monthly" => 12m + 2m * Math.Max(0, seats - IncludedTeamMembers),
-        _ => 0m
-    };
+        var extra = Math.Max(0, seats - IncludedTeamMembers);
+        var standard = Math.Min(extra, VolumeFrom - IncludedTeamMembers);
+        var volume = extra - standard;
+        return plan switch
+        {
+            "yearly" => 120m + 20m * standard + 15m * volume,
+            "monthly" => 12m + 2m * standard + 1.5m * volume,
+            _ => 0m
+        };
+    }
+
+    /// <summary>
+    /// A 30-day free trial, started by the business itself in the portal: a demo key for its account. One per
+    /// account and per email address, and only for an account that hasn't had a licence.
+    /// </summary>
+    public (string? Key, string? Problem) StartTrial(string accountId)
+    {
+        var account = customers.GetAccount(accountId)!;
+        if (licences.ForAccount(accountId).Count > 0)
+            return (null, "Your account already has a licence or trial, so a free trial isn't available. Choose a plan below instead.");
+        var email = account.Email.Trim();
+        if (email.Length > 0 && licences.All().Any(l => l.Plan == "demo" && l.AccountId is { } other && other != accountId
+                && customers.GetAccount(other) is { } o && string.Equals(o.Email.Trim(), email, StringComparison.OrdinalIgnoreCase)))
+            return (null, "A free trial has already been used with this email address. Choose a plan below, or email ZonoSoft@outlook.com.");
+        var last = LicenceService.UkToday(DateTime.UtcNow).AddDays(TrialDays - 1);
+        var (licence, key) = licences.Create(account.BusinessName, "", "demo", TrialTeamMembers, last, 1, $"{TrialDays}-day free trial (portal)",
+            accountId: accountId, secrets: secrets);
+        licences.Log(licence.Id, "trial started", $"{TrialDays} days to {last:yyyy-MM-dd} · account {accountId} · terms of {Terms.Version}");
+        return (key, null);
+    }
 
     private static string Clip(string? s, int max) => (s ?? "").Trim() is var t && t.Length > max ? t[..max] : (s ?? "").Trim();
 
@@ -216,6 +247,8 @@ public sealed class CustomerService(CustomerStore customers, LicenceStore licenc
             a.Username, a.BusinessName, a.ContactName, a.Email,
             created = a.CreatedUtc,
             payOnline = payments.Enabled,
+            canTrial = licences.ForAccount(accountId).Count == 0,
+            trialDays = TrialDays,
             manageBilling = payments.Enabled && payments.HasCustomer(accountId),
             licences = licences.ForAccount(accountId).Select(l => new
             {
@@ -242,6 +275,14 @@ public sealed class CustomerService(CustomerStore customers, LicenceStore licenc
     {
         var account = customers.GetAccount(accountId)!;
         var mine = licences.ForAccount(accountId);
+        var plan = r.Plan is "yearly" ? "yearly" : "monthly";
+        var seats = Math.Clamp(r.TeamSeats ?? IncludedTeamMembers, IncludedTeamMembers, 10000);
+        // Buying after (or during) the free trial keeps the trial's key, so the app carries on without a new key.
+        // The licence is only changed once the payment arrives (from what the checkout was for).
+        var trial = r.LicenceId is { Length: > 0 } tid
+            ? mine.FirstOrDefault(l => l.Id == tid && l.Plan == "demo")
+            : mine.Where(l => l.Plan == "demo" && l.Status != "revoked").FirstOrDefault(_ => !mine.Any(o => o.Plan != "demo" && o.Status != "revoked"));
+        if (trial is not null) return (trial with { Plan = plan, TeamSeats = seats }, null);
         if (r.LicenceId is { Length: > 0 } id)
         {
             var chosen = mine.FirstOrDefault(l => l.Id == id);
@@ -251,8 +292,6 @@ public sealed class CustomerService(CustomerStore customers, LicenceStore licenc
                 return (null, "This licence is already paid by card. Use \"Manage payments\" to change the card or see invoices.");
             return (chosen, null);
         }
-        var plan = r.Plan is "yearly" ? "yearly" : "monthly";
-        var seats = Math.Clamp(r.TeamSeats ?? IncludedTeamMembers, IncludedTeamMembers, 10000);
         if (mine.FirstOrDefault(l => l.Status == "pending") is { } unpaid)
         {
             licences.Update(unpaid.Id, null, null, plan, seats, null, false, null, null, null);

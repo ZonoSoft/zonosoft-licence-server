@@ -291,6 +291,14 @@ mine.MapPost("/checkout", async (BuyRequest r, CustomerService svc, CustomerStor
     var (url, payProblem) = await pay.CheckoutAsync(licence, store.GetAccount(id)!, c.RequestAborted);
     return url is null ? Results.Json(new { ok = false, message = payProblem }, statusCode: 400) : Results.Json(new { ok = true, url });
 });
+// A 30-day free trial, started by the business itself (once per account and email address)
+mine.MapPost("/trial", (BuyRequest r, CustomerService svc, HttpContext c) =>
+{
+    if (r.ForBusiness != true)
+        return Results.Json(new { ok = false, message = "Please confirm you're trying it for your business and agree to the terms." }, statusCode: 400);
+    var (key, problem) = svc.StartTrial((string)c.Items["account"]!);
+    return key is null ? Results.Json(new { ok = false, message = problem }, statusCode: 400) : Results.Json(new { ok = true, key });
+});
 mine.MapPost("/billing", async (Payments pay, HttpContext c) =>
 {
     var (url, problem) = await pay.BillingPortalAsync((string)c.Items["account"]!, c.RequestAborted);

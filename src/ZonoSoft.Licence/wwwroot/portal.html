@@ -169,8 +169,13 @@
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const day = s => s ? new Date(s).toLocaleDateString("en-GB", { day:"numeric", month:"long", year:"numeric" }) : "";
+// The price: £12 a month (£120 a year) with 5 team members, then £2 (£20) each up to 50, then £1.50 (£15) each
+const priceOf = (plan, seats) => {
+  const extra = Math.max(0, seats - 5), standard = Math.min(extra, 45), volume = extra - standard;
+  return plan === "yearly" ? 120 + 20 * standard + 15 * volume : 12 + 2 * standard + 1.5 * volume;
+};
 const money = n => "£" + Number(n).toFixed(Number(n) % 1 ? 2 : 0);
-const planName = p => ({ monthly:"Monthly", yearly:"Yearly", lifetime:"Lifetime", trial:"Extended trial", demo:"Demo" })[p] || p;
+const planName = p => ({ monthly:"Monthly", yearly:"Yearly", lifetime:"Lifetime", trial:"Extended trial", demo:"Free trial" })[p] || p;
 const statusName = s => ({ active:"Active", pending:"Waiting for payment", expired:"Expired", revoked:"Cancelled" })[s] || s;
 
 
@@ -223,9 +228,18 @@ async function load() {
   $("uName").textContent = me.username;
   $("dBusiness").value = me.businessName; $("dContact").value = me.contactName; $("dEmail").value = me.email;
 
-  const payable = l => me.payOnline && (l.status === "pending" || l.status === "expired");
+  const payable = l => me.payOnline && l.plan !== "demo" && (l.status === "pending" || l.status === "expired");
   const payButton = l => payable(l)
     ? `<p><button class="primary" type="button" data-pay="${esc(l.id)}">Pay ${money(l.price)} by card or PayPal</button></p>` : "";
+  const buyForm = (licenceId, button) => `<form id="buyForm" data-licence="${esc(licenceId || "")}">
+      <div class="grid">
+        <div><label for="bPlan">Plan</label><select id="bPlan"><option value="monthly">Monthly</option><option value="yearly">Yearly (2 months free)</option></select></div>
+        <div><label for="bSeats">Team members</label><input id="bSeats" type="number" min="5" max="10000" step="1" value="5" required></div>
+      </div>
+      <p class="muted" id="bPrice"></p>
+      <p><button class="primary" type="submit">${button}</button></p>
+    </form>`;
+  const isTrial = l => l.plan === "demo";
   $("licences").innerHTML = me.licences.length ? me.licences.map(l => `
     ${l.key
       ? `<div class="key"><span>${esc(l.key)}</span><button type="button" data-copy="${esc(l.key)}">Copy</button></div>`
@@ -233,31 +247,34 @@ async function load() {
         ? `<div class="key"><span style="font:600 16px/1.4 inherit;letter-spacing:0">Your licence key appears here as soon as you've paid.</span></div>`
         : `<div class="key"><span>ZSFT-…-${esc(l.keyHint)}</span></div>`}
     <dl>
-      <dt>Status</dt><dd><span class="pill ${esc(l.status)}">${esc(statusName(l.status))}</span></dd>
+      <dt>Status</dt><dd><span class="pill ${esc(l.status)}">${esc(isTrial(l) ? (l.status === "expired" ? "Trial ended" : "Free trial") : statusName(l.status))}</span></dd>
       <dt>Plan</dt><dd>${esc(planName(l.plan))} · ${l.teamSeats} team members${l.price ? ` · ${money(l.price)} a ${l.plan === "yearly" ? "year" : "month"}` : ""}</dd>
-      <dt>Paid until</dt><dd>${l.paidUntil ? day(l.paidUntil) : (l.status === "pending" ? "Not paid yet" : "No end date")}</dd>
+      <dt>${isTrial(l) ? "Trial ends" : "Paid until"}</dt><dd>${l.paidUntil ? day(l.paidUntil) : (l.status === "pending" ? "Not paid yet" : "No end date")}</dd>
       <dt>Used on</dt><dd>${l.usedOn.length ? l.usedOn.map(u => `${esc(u.businessName || u.deviceName)} <span class="muted">(${esc(u.platform)} ${esc(u.appVersion)}, last checked ${day(u.lastSeenUtc)})</span>`).join("<br>") : "Not in use"}</dd>
     </dl>
-    ${l.status === "pending" ? `<p class="note">Your licence starts as soon as you've paid. ${l.usedOn.length
+    ${isTrial(l) ? `<p class="note">${l.status === "expired"
+        ? "Your free trial has ended, so ZonoSoft HR is read-only. Nothing has been deleted: choose a plan to carry on with the same key."
+        : `Enter the key in ZonoSoft HR: Settings, then Licence. The trial ends at the end of ${day(l.paidUntil)}. Choose a plan before then to carry on with the same key; nothing is taken until you do.`}</p>
+      ${me.payOnline && !me.licences.some(o => !isTrial(o) && o.status !== "revoked") ? buyForm(l.id, "Buy now: keeps this key") : ""}` : ""}
+    ${!isTrial(l) && l.status === "pending" ? `<p class="note">Your licence starts as soon as you've paid. ${l.usedOn.length
         ? "ZonoSoft HR picks it up by itself — there's nothing to type in."
         : "Then enter the key in ZonoSoft HR: Settings, then Licence."}</p>` : ""}
-    ${l.status === "expired" ? `<p class="note">This licence has run out, so ZonoSoft HR is read-only. Pay to carry on; the app picks it up by itself.</p>` : ""}
+    ${!isTrial(l) && l.status === "expired" ? `<p class="note">This licence has run out, so ZonoSoft HR is read-only. Pay to carry on; the app picks it up by itself.</p>` : ""}
     ${!l.key && l.status !== "pending" ? `<p class="muted">The full key isn't shown for licences made before the portal opened. Contact us for a new key if you need it.</p>` : ""}
     ${payButton(l)}
-  `).join("<hr>") : me.payOnline ? `<p><strong>No licence yet.</strong> Choose a plan and pay online, then enter the key in ZonoSoft HR (Settings, then Licence). To try it first, email ZonoSoft@outlook.com for a free demo key.</p>
-    <form id="buyForm">
-      <div class="grid">
-        <div><label for="bPlan">Plan</label><select id="bPlan"><option value="monthly">Monthly</option><option value="yearly">Yearly (2 months free)</option></select></div>
-        <div><label for="bSeats">Team members</label><input id="bSeats" type="number" min="5" max="10000" step="1" value="5" required></div>
-      </div>
-      <p class="muted" id="bPrice"></p>
-      <p><button class="primary" type="submit">Pay by card or PayPal</button></p>
-    </form>` : `<p><strong>No licence yet.</strong></p>
+  `).join("<hr>") : (me.canTrial ? `<section class="trial">
+      <h3 style="margin:0 0 6px">Try it free for ${me.trialDays} days</h3>
+      <p>Every feature, up to 50 team members, on all your devices. No card needed, and nothing is taken when the trial ends.</p>
+      <label class="agree"><input type="checkbox" id="trialOk">
+        <span>I'm trying this for my business (not as a consumer) and I agree to the <a href="/terms" target="_blank" rel="noopener">terms</a>.</span></label>
+      <p><button class="primary" type="button" id="startTrial">Start my free trial</button></p>
+    </section><hr>` : "") + (me.payOnline ? `<p><strong>${me.canTrial ? "Or buy now." : "No licence yet."}</strong> Choose a plan and pay online, then enter the key in ZonoSoft HR (Settings, then Licence).</p>
+    ${buyForm("", "Pay by card or PayPal")}` : `<p><strong>No licence yet.</strong></p>
     <ol class="muted" style="padding-left:1.2em">
-      <li><a href="/software">Download ZonoSoft HR</a>. To try it before buying, email ZonoSoft@outlook.com for a free demo key.</li>
+      <li><a href="/software">Download ZonoSoft HR</a>.</li>
       <li>In the app, go to Settings, then Licence, then Buy a licence.</li>
       <li>Use this account's username and password there. The licence is added to this account.</li>
-    </ol>`;
+    </ol>`);
   // Licences are sold to businesses: the buyer confirms that, and the terms, before paying (recorded on the server)
   if (me.payOnline && ($("buyForm") || me.licences.some(payable))) {
     const box = `<label class="agree"><input type="checkbox" id="bizOk">
@@ -269,12 +286,25 @@ async function load() {
   if ($("buyForm")) {
     const price = () => {
       const seats = Math.max(5, parseInt($("bSeats").value || "5", 10) || 5), yearly = $("bPlan").value === "yearly";
-      const amount = (yearly ? 120 : 12) + (yearly ? 20 : 2) * (seats - 5);
-      $("bPrice").textContent = `${money(amount)} a ${yearly ? "year" : "month"} for ${seats} team members (5 included; then ${yearly ? "£20 a year" : "£2 a month"} each).`;
+      $("bPrice").textContent = `${money(priceOf(yearly ? "yearly" : "monthly", seats))} a ${yearly ? "year" : "month"} for ${seats} team members ` +
+        `(5 included; then ${yearly ? "£20 a year" : "£2 a month"} each up to 50, and ${yearly ? "£15 a year" : "£1.50 a month"} each after that).`;
     };
     $("bPlan").onchange = price; $("bSeats").oninput = price; price();
-    $("buyForm").onsubmit = e => { e.preventDefault(); pay({ plan: $("bPlan").value, teamSeats: parseInt($("bSeats").value, 10) }); };
+    $("buyForm").onsubmit = e => {
+      e.preventDefault();
+      const body = { plan: $("bPlan").value, teamSeats: parseInt($("bSeats").value, 10) };
+      if ($("buyForm").dataset.licence) body.licenceId = $("buyForm").dataset.licence;
+      pay(body);
+    };
   }
+  if ($("startTrial")) $("startTrial").onclick = async () => {
+    if (!$("trialOk").checked) { flash("Please tick the box to confirm it's for your business and you agree to the terms.", true); $("trialOk").focus(); return; }
+    $("startTrial").disabled = true;
+    const j = await call("/trial", { forBusiness: true });
+    if (!j.ok) { $("startTrial").disabled = false; flash(j.message || "Couldn't start the trial.", true); return; }
+    await load();
+    flash("Your free trial has started. Copy the key below and enter it in ZonoSoft HR: Settings, then Licence.");
+  };
 
   const due = me.licences.find(l => l.status === "pending" || l.status === "expired") || me.licences[0];
   const secure = `<p class="muted">Payments are taken by <strong>Stripe</strong> on its own secure page. Your card details go to Stripe, never to ZonoSoft. Pay by card or PayPal; the licence renews by itself until you cancel.</p>`;
@@ -295,7 +325,7 @@ async function load() {
 }
 
 // ---------- Subscriptions ----------
-const price = (plan, seats) => (plan === "yearly" ? 120 : 12) + (plan === "yearly" ? 20 : 2) * (Math.max(5, seats) - 5);
+const price = (plan, seats) => priceOf(plan, Math.max(5, seats));
 const per = plan => plan === "yearly" ? "year" : "month";
 let subs = [];
 

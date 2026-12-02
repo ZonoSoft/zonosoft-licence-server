@@ -13,19 +13,21 @@
     nav.addEventListener("click", e => { if (e.target.closest("a")) { nav.classList.remove("open"); toggle.setAttribute("aria-expanded", "false"); toggle.textContent = "Menu"; } });
   }
 
-  // Price calculator: £12/month or £120/year, 5 team members included, +£2/month or +£20/year each
+  // Price calculator: £12/month or £120/year, 5 team members included, +£2/month or +£20/year each up to 50, then £1.50 or £15
   const calc = $("#calc");
   if (calc) {
     let seats = 5;
     const render = () => {
       const yearly = calc.querySelector("input[name=plan]:checked").value === "yearly";
       const extra = Math.max(0, seats - 5);
-      const total = yearly ? 120 + 20 * extra : 12 + 2 * extra;
+      const standard = Math.min(extra, 45), volume = extra - standard;
+      const total = yearly ? 120 + 20 * standard + 15 * volume : 12 + 2 * standard + 1.5 * volume;
       $("#seats").textContent = seats;
-      $("#total").innerHTML = `£${total} <small>a ${yearly ? "year" : "month"}</small>`;
+      $("#total").innerHTML = `£${Number.isInteger(total) ? total : total.toFixed(2)} <small>a ${yearly ? "year" : "month"}</small>`;
       $("#totalNote").textContent = extra === 0
-        ? `5 team members included. Each extra person is £${yearly ? "20 a year" : "2 a month"}.`
-        : `5 included + ${extra} extra at £${yearly ? "20 a year" : "2 a month"} each.`;
+        ? `5 team members included. Each extra person is £${yearly ? "20 a year" : "2 a month"}, and ${yearly ? "£15" : "£1.50"} after 50.`
+        : volume === 0 ? `5 included + ${extra} extra at £${yearly ? "20 a year" : "2 a month"} each.`
+        : `5 included + 45 at £${yearly ? "20" : "2"} + ${volume} at ${yearly ? "£15" : "£1.50"} each (a ${yearly ? "year" : "month"}).`;
       calc.querySelector("[data-step='-1']").disabled = seats <= 5;
     };
     calc.addEventListener("click", e => {
