@@ -47,6 +47,18 @@
   .tabs button { border:0; border-bottom:3px solid transparent; border-radius:0; background:none; padding:10px 14px; color:var(--muted); }
   .tabs button[aria-selected="true"] { color:var(--accent); border-bottom-color:var(--accent); }
   .tabs button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+  .paused, .cancelling { background:var(--warn-soft); color:var(--warn); } .past_due, .cancelled { background:#fee2e2; color:var(--warn); }
+  .sub { border:1px solid var(--line); border-radius:12px; padding:16px; margin-top:14px; }
+  .sub-head { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
+  .sub-head strong { font-family:"Archivo",system-ui,sans-serif; font-size:17px; }
+  .actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:14px; }
+  .actions button[aria-expanded="true"] { border-color:var(--accent); color:var(--accent); }
+  button.danger { color:var(--warn); }
+  .panel { background:var(--accent-soft); border-radius:10px; padding:14px; margin-top:12px; }
+  .panel p { margin:0 0 10px; }
+  .panel .row { display:flex; gap:10px; flex-wrap:wrap; align-items:end; }
+  .panel .row > div { flex:1 1 180px; }
+  .panel label { margin-top:0; }
   @media (max-width:520px) { dl { grid-template-columns:1fr; } dt { margin-top:6px; } }
 </style>
 </head>
@@ -83,6 +95,7 @@
     <p class="muted" id="since"></p>
     <nav class="tabs" role="tablist" aria-label="Your account">
       <button type="button" role="tab" id="tab-licences" aria-controls="panel-licences" data-tab="licences">Licences</button>
+      <button type="button" role="tab" id="tab-subscriptions" aria-controls="panel-subscriptions" data-tab="subscriptions">Subscriptions</button>
       <button type="button" role="tab" id="tab-payments" aria-controls="panel-payments" data-tab="payments">Payments</button>
       <button type="button" role="tab" id="tab-downloads" aria-controls="panel-downloads" data-tab="downloads">Downloads</button>
       <button type="button" role="tab" id="tab-account" aria-controls="panel-account" data-tab="account">Account details</button>
@@ -93,6 +106,14 @@
     <section class="card">
       <h2>Your licences</h2>
       <div id="licences"></div>
+    </section>
+    </div>
+
+    <div role="tabpanel" id="panel-subscriptions" aria-labelledby="tab-subscriptions">
+    <section class="card">
+      <h2>Your subscriptions</h2>
+      <p class="muted">Change team members, switch between monthly and yearly, pause a monthly plan, or cancel. Changes go through Stripe straight away.</p>
+      <div id="subscriptions"><p class="muted">Loading…</p></div>
     </section>
     </div>
 
@@ -164,8 +185,8 @@ async function call(path, body) {
   return j;
 }
 
-// Tabs: Licences, Payments, Downloads, Account details (the address remembers which, e.g. /portal#payments)
-const TABS = ["licences", "payments", "downloads", "account"];
+// Tabs: Licences, Subscriptions, Payments, Downloads, Account details (the address remembers which, e.g. /portal#payments)
+const TABS = ["licences", "subscriptions", "payments", "downloads", "account"];
 function openTab(name, focus) {
   if (!TABS.includes(name)) name = "licences";
   for (const t of TABS) {
@@ -174,6 +195,7 @@ function openTab(name, focus) {
     $("panel-" + t).classList.toggle("hidden", !on);
   }
   if (focus) $("tab-" + name).focus();
+  if (name === "subscriptions" && !$("homeView").classList.contains("hidden")) loadSubs();
   if (location.hash.slice(1) !== name) history.replaceState(null, "", "/portal" + (name === "licences" ? "" : "#" + name));
 }
 document.querySelector(".tabs").onclick = e => { const b = e.target.closest("button[data-tab]"); if (b) openTab(b.dataset.tab); };
@@ -258,18 +280,125 @@ async function load() {
   const secure = `<p class="muted">Payments are taken by <strong>Stripe</strong> on its own secure page. Your card details go to Stripe, never to ZonoSoft. Pay by card or PayPal; the licence renews by itself until you cancel.</p>`;
   $("payment").innerHTML = (me.payOnline
       ? (due && due.price ? `<dl><dt>Amount</dt><dd>${money(due.price)} a ${due.plan === "yearly" ? "year" : "month"} (${due.teamSeats} team members)</dd></dl>` : "") + secure +
-        (me.manageBilling ? `<p><button type="button" id="billing">Manage payments and invoices</button></p><p class="muted">Change your card, download invoices or cancel. A cancelled licence runs to the end of the period you've paid for.</p>` : "")
+        (me.manageBilling ? `<p><button type="button" id="billing">Manage payments and invoices</button></p><p class="muted">Change your card or download invoices. To change team members, switch plan, pause or cancel, use the Subscriptions tab.</p>` : "")
       : due && due.price
         ? `<dl><dt>Amount</dt><dd>${money(due.price)} a ${due.plan === "yearly" ? "year" : "month"} (${due.teamSeats} team members)</dd>
              <dt>Payment methods</dt><dd>Card and PayPal payments are coming soon.</dd></dl>
            <p class="note">To pay now, email <a href="mailto:ZonoSoft@outlook.com?subject=${encodeURIComponent("Licence payment: " + me.businessName)}">ZonoSoft@outlook.com</a> with your business name and we'll tell you how to pay. Your licence starts when payment arrives.</p>`
         : `<p class="muted">Nothing to pay.</p>`);
+  if (!$("panel-subscriptions").classList.contains("hidden")) await loadSubs();
   if ($("billing")) $("billing").onclick = async () => {
     const j = await call("/billing", {});
     if (j.ok && j.url) location.href = j.url; else flash(j.message || "Couldn't open the payments page.", true);
   };
   return me;
 }
+
+// ---------- Subscriptions ----------
+const price = (plan, seats) => (plan === "yearly" ? 120 : 12) + (plan === "yearly" ? 20 : 2) * (Math.max(5, seats) - 5);
+const per = plan => plan === "yearly" ? "year" : "month";
+let subs = [];
+
+async function loadSubs() {
+  const box = $("subscriptions");
+  let j; try { j = await call("/subscriptions"); } catch { return; }
+  subs = j.items || [];
+  if (!j.ok && !subs.length) { box.innerHTML = `<p class="note">${esc(j.message || "Couldn't load your subscriptions.")}</p>`; return; }
+  box.innerHTML = (j.ok ? "" : `<p class="note">${esc(j.message)}</p>`) + (subs.length ? subs.map(subCard).join("") :
+    `<p><strong>No subscriptions yet.</strong> A subscription starts when you pay for a licence online (Licences tab). Licences paid another way don't appear here.</p>`);
+}
+
+function subCard(s) {
+  const id = esc(s.licenceId);
+  const when = s.nextPayment ? `<dt>Next payment</dt><dd>${money(s.nextAmount)} on ${esc(s.nextPayment)}</dd>` : "";
+  const btn = (act, text, cls) => `<button type="button" class="${cls || ""}" data-sub="${id}" data-act="${act}" aria-expanded="false">${text}</button>`;
+  const live = s.status !== "cancelled";
+  return `<div class="sub" id="sub-${id}">
+    <div class="sub-head"><strong>${esc(s.product)} <span class="muted" style="font-weight:400">ZSFT-…-${esc(s.keyHint)}</span></strong>
+      <span class="pill ${esc(s.status)}">${esc(s.statusText)}</span></div>
+    <dl>
+      <dt>Plan</dt><dd>${esc(planName(s.plan))}: ${money(s.price)} a ${per(s.plan)}</dd>
+      <dt>Team members</dt><dd>${s.seats}</dd>
+      ${when}
+      ${s.pendingChange ? `<dt>Coming up</dt><dd>${esc(s.pendingChange)}</dd>` : ""}
+    </dl>
+    ${s.status === "paused" ? `<p class="note" style="margin-top:12px">No payments are taken while paused. ZonoSoft HR keeps working until the end of the month you've paid for, then it's read-only (nothing is lost) until you resume.</p>` : ""}
+    ${s.status === "cancelling" ? `<p class="note" style="margin-top:12px">There are no more payments. Changed your mind? Keep the subscription and it carries on as before.</p>` : ""}
+    <div class="actions">
+      ${live && s.status !== "cancelling" && s.status !== "paused" ? btn("seats", "Change team members") : ""}
+      ${live && s.status === "active" && !s.canUndoSwitch ? btn("plan", s.plan === "monthly" ? "Switch to yearly" : "Switch to monthly") : ""}
+      ${s.canUndoSwitch ? btn("undo-switch", "Stay on yearly") : ""}
+      ${s.canPause ? btn("pause", "Pause") : ""}
+      ${s.canResume ? btn("resume", "Resume", "primary") : ""}
+      ${s.canKeep ? btn("keep", "Keep subscription", "primary") : ""}
+      ${s.canCancel ? btn("cancel", "Cancel subscription", "danger") : ""}
+    </div>
+    <div class="panel hidden" id="panel-${id}" role="region" aria-label="Change subscription"></div>
+    <div class="msg" id="msg-${id}" role="status"></div>
+  </div>`;
+}
+
+function subPanel(s, act) {
+  const go = (text, cls) => `<button type="button" class="${cls || "primary"}" data-go="${esc(s.licenceId)}" data-act="${act}">${text}</button>`;
+  const close = `<button type="button" data-close="${esc(s.licenceId)}">Not now</button>`;
+  switch (act) {
+    case "seats": return `<div class="row">
+        <div><label for="seats-${esc(s.licenceId)}">Team members (at least 5)</label>
+        <input id="seats-${esc(s.licenceId)}" type="number" min="5" max="10000" step="1" value="${s.seats}"></div>
+        <div>${go("Change team members")} ${close}</div></div>
+        <p class="muted" id="seatsNote-${esc(s.licenceId)}" style="margin:10px 0 0"></p>`;
+    case "plan": return s.plan === "monthly"
+      ? `<p>The yearly plan is ${money(price("yearly", s.seats))} a year for ${s.seats} team members (2 months free). It starts today: what's left of this month is taken off, and the rest is charged now.</p><p>${go("Switch to yearly")} ${close}</p>`
+      : `<p>Your year is already paid for, so you stay yearly until it ends${s.nextPayment ? ` on ${esc(s.nextPayment)}` : ""}. Then it's ${money(price("monthly", s.seats))} a month. You can undo this until then.</p><p>${go("Switch to monthly when the year ends")} ${close}</p>`;
+    case "pause": return `<p>Pause payments for a while, for example over a quiet season. ZonoSoft HR keeps working until the end of the month you've paid for, then it's read-only (your data is kept) until payments start again.</p>
+        <div class="row"><div><label for="months-${esc(s.licenceId)}">Pause for</label>
+        <select id="months-${esc(s.licenceId)}"><option value="1">1 month</option><option value="2">2 months</option><option value="3">3 months</option><option value="0">Until I resume it</option></select></div>
+        <div>${go("Pause payments")} ${close}</div></div>`;
+    case "resume": return `<p>Payments start again from your next payment date, and ZonoSoft HR carries on working.</p><p>${go("Resume payments")} ${close}</p>`;
+    case "cancel": return `<p>No more payments will be taken. The licence works until${s.nextPayment ? ` ${esc(s.nextPayment)}` : " the end of what you've paid for"}, then ZonoSoft HR is read-only. You can keep the subscription any time before then.${s.plan === "monthly" ? " If it's just for a while, pausing may suit you better." : ""}</p><p>${go("Cancel subscription", "danger")} ${close}</p>`;
+    case "keep": return `<p>Carry on as before: payments continue on the usual date.</p><p>${go("Keep subscription")} ${close}</p>`;
+    case "undo-switch": return `<p>Stay on the yearly plan at ${money(price("yearly", s.seats))} a year. Nothing is charged now.</p><p>${go("Stay on yearly")} ${close}</p>`;
+  }
+  return "";
+}
+
+function seatsNote(s) {
+  const n = parseInt($("seats-" + s.licenceId).value, 10) || 0, note = $("seatsNote-" + s.licenceId);
+  if (n < 5) { note.textContent = "A licence includes at least 5 team members."; return; }
+  const amount = money(price(s.plan, n));
+  note.textContent = n > s.seats
+    ? `${amount} a ${per(s.plan)} from now. The extra ${n - s.seats} are added straight away, and the difference for the rest of this ${per(s.plan)} is charged now.`
+    : n < s.seats ? `${amount} a ${per(s.plan)} from your next payment${s.nextPayment ? ` on ${s.nextPayment}` : ""}. You keep ${s.seats} until then.`
+    : "That's what you have now.";
+}
+
+$("subscriptions").onclick = async e => {
+  const t = e.target.closest("button"); if (!t) return;
+  const id = t.dataset.sub || t.dataset.go || t.dataset.close, s = subs.find(x => x.licenceId === id); if (!s) return;
+  const panel = $("panel-" + id), msg = $("msg-" + id);
+  if (t.dataset.close) { panel.classList.add("hidden"); $("sub-" + id).querySelectorAll("[aria-expanded]").forEach(b => b.setAttribute("aria-expanded", "false")); return; }
+  if (t.dataset.sub) {
+    const open = t.getAttribute("aria-expanded") !== "true";
+    $("sub-" + id).querySelectorAll("[aria-expanded]").forEach(b => b.setAttribute("aria-expanded", "false"));
+    msg.textContent = "";
+    if (!open) { panel.classList.add("hidden"); return; }
+    t.setAttribute("aria-expanded", "true");
+    panel.innerHTML = subPanel(s, t.dataset.act); panel.classList.remove("hidden");
+    const input = $("seats-" + id);
+    if (input) { input.oninput = () => seatsNote(s); seatsNote(s); input.focus(); }
+    return;
+  }
+  // Go: make the change
+  const act = t.dataset.act, body = {};
+  if (act === "seats") body.teamSeats = parseInt($("seats-" + id).value, 10) || 0;
+  if (act === "plan") body.plan = s.plan === "monthly" ? "yearly" : "monthly";
+  if (act === "pause") body.months = parseInt($("months-" + id).value, 10) || 0;
+  t.disabled = true; t.textContent = "Working…";
+  const j = await call(`/subscriptions/${encodeURIComponent(id)}/${act}`, body);
+  if (!j.ok) { t.disabled = false; t.textContent = "Try again"; msg.className = "msg bad"; msg.textContent = j.message || "That didn't work."; return; }
+  await load();   // refreshes the licences and, as this tab is open, the subscriptions
+  const m2 = $("msg-" + id); if (m2) { m2.className = "msg good"; m2.textContent = j.message; }
+};
 
 function flash(text, bad) {
   $("flash").textContent = text;

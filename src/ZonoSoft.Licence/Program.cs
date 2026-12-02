@@ -297,6 +297,19 @@ mine.MapPost("/billing", async (Payments pay, HttpContext c) =>
     return url is null ? Results.Json(new { ok = false, message = problem }, statusCode: 400) : Results.Json(new { ok = true, url });
 });
 
+// The customer's subscriptions: see them as Stripe has them now, and change them
+mine.MapGet("/subscriptions", async (Payments pay, HttpContext c) =>
+{
+    var (items, problem) = await pay.SubscriptionsAsync((string)c.Items["account"]!, c.RequestAborted);
+    return Results.Json(new { ok = problem is null, message = problem, items });
+});
+mine.MapPost("/subscriptions/{licenceId}/{action}", async (string licenceId, string action, SubscriptionChange? r, Payments pay, HttpContext c) =>
+{
+    if (action is not ("seats" or "plan" or "pause" or "resume" or "cancel" or "keep" or "undo-switch")) return Results.NotFound();
+    var (ok, message) = await pay.ChangeAsync((string)c.Items["account"]!, licenceId, action, r?.TeamSeats, r?.Plan, r?.Months, c.RequestAborted);
+    return Results.Json(new { ok, message }, statusCode: ok ? 200 : 400);
+});
+
 // Stripe tells us about payments (signed; see Payments.SignatureValid)
 app.MapPost("/api/stripe/webhook", async (HttpContext c, Payments pay) =>
 {
@@ -542,6 +555,7 @@ app.Run();
 
 public sealed record HrAdminReset(string? Username);
 public sealed record NewLicence(string BusinessName, string? Email, string? Plan, int? TeamSeats, string? Expires, int? MaxActivations, string? Notes, string? Product = null);
+public sealed record SubscriptionChange(int? TeamSeats, string? Plan, int? Months);
 public sealed record LicenceChange(string? BusinessName, string? Email, string? Plan, int? TeamSeats, string? Expires, int? MaxActivations, string? Status, string? Notes, string? Product = null);
 
 public partial class Program;

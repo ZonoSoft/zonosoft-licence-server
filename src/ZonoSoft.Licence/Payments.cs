@@ -242,6 +242,8 @@ public sealed class Payments
             new("metadata[pence]", pence),
             new("subscription_data[metadata][licence_id]", licence.Id),
             new("subscription_data[metadata][pence]", pence),
+            new("subscription_data[metadata][plan]", licence.Plan),
+            new("subscription_data[metadata][seats]", licence.TeamSeats.ToString(CultureInfo.InvariantCulture)),
             new("subscription_data[description]", $"{licence.BusinessName} · licence ending {licence.KeyHint}"),
             new("success_url", WebsiteUrl + "/portal?paid={CHECKOUT_SESSION_ID}"),
             new("cancel_url", WebsiteUrl + "/portal?cancelled=1")
@@ -339,6 +341,15 @@ public sealed class Payments
                 // checkout event: that event does the first payment, so nothing is needed here yet.
                 var licenceId = LocalFor("subscription", subscription);
                 if (licenceId is null || _licences.Get(licenceId) is not { } renewing) return 200;
+                // A part-period invoice from a change made in the portal (more team members now, or monthly to yearly):
+                // it pays for the change, not a whole period, so it isn't held to the agreed price. Its new period end
+                // (if any) comes from Stripe, and a licence is never shortened.
+                if (Str(obj, "billing_reason") == "subscription_update")
+                {
+                    if (Long(obj, "amount_paid") is > 0 && Str(obj, "currency") is null or "gbp")
+                        return await PaidAsync(c, licenceId, subscription, "change paid", cancel);
+                    return 200;
+                }
                 var agreed = long.TryParse(Link("agreed", licenceId), NumberStyles.Integer, CultureInfo.InvariantCulture, out var ag) ? ag : 0;
                 if (Long(obj, "amount_paid") is not { } amount || amount < agreed || Str(obj, "currency") is { } icur && icur != "gbp")
                 {
@@ -382,6 +393,16 @@ public sealed class Payments
             if (end is null && r.TryGetProperty("items", out var items) && items.TryGetProperty("data", out var data) && data.GetArrayLength() > 0)
                 end = Long(data[0], "current_period_end");
             if (end is { } e) until = DateOnly.FromDateTime(DateTimeOffset.FromUnixTimeSeconds(e).UtcDateTime).AddDays(1);
+            // Changes made in the portal (fewer team members, or yearly to monthly) take effect when they're paid for
+            var lic0 = _licences.Get(licenceId)!;
+            var metaPlan = Str(r, "metadata", "plan");
+            var plan = metaPlan is "monthly" or "yearly" ? metaPlan : lic0.Plan;
+            var seats = int.TryParse(Str(r, "metadata", "seats"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var st) && st >= CustomerService.IncludedTeamMembers ? st : lic0.TeamSeats;
+            if (plan != lic0.Plan || seats != lic0.TeamSeats)
+            {
+                _licences.Update(licenceId, null, null, plan, seats, null, false, null, null, null);
+                _licences.Log(licenceId, "subscription changed", $"now {plan}, {seats} team members");
+            }
         }
         var licence = _licences.Get(licenceId)!;
         until ??= LicenceService.UkToday(DateTime.UtcNow).AddMonths(licence.Plan == "yearly" ? 12 : 1).AddDays(1);
@@ -390,6 +411,266 @@ public sealed class Payments
         _licences.Log(licenceId, "paid", $"{what} · paid until {until.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)}");
         return 200;
     }
+
+    // ---------- Managing a subscription (customer portal) ----------
+
+    /// <summary>A subscription as the customer sees it in the portal.</summary>
+    public sealed record SubscriptionView(
+        string LicenceId, string KeyHint, string Product, string Plan, int Seats, decimal Price, string Status, string StatusText,
+        string? NextPayment, decimal? NextAmount, string? PausedUntil, string? PendingChange,
+        bool CanPause, bool CanResume, bool CanCancel, bool CanKeep, bool CanUndoSwitch);
+
+    private sealed record Sub(string Id, string Status, bool CancelAtEnd, long? PeriodStart, long? PeriodEnd, string? ItemId, string? PriceId,
+        string? ProductId, long UnitAmount, string Interval, string? PauseBehaviour, long? PausesUntil, string? ScheduleId, int? Seats, string? Plan);
+
+    private async Task<(Sub? Sub, string? Problem)> ReadAsync(Config c, string subscription, CancellationToken cancel)
+    {
+        var got = await CallAsync(c.SecretKey, HttpMethod.Get, "/v1/subscriptions/" + Uri.EscapeDataString(subscription), null, cancel);
+        if (got.Error is { } e) return (null, e);
+        var r = got.Json!.RootElement;
+        JsonElement item = default;
+        var hasItem = r.TryGetProperty("items", out var items) && items.TryGetProperty("data", out var data) && data.GetArrayLength() > 0 && (item = data[0]).ValueKind == JsonValueKind.Object;
+        var price = hasItem && item.TryGetProperty("price", out var pr) ? pr : default;
+        long? pauseUntil = null; string? pauseBehaviour = null;
+        if (r.TryGetProperty("pause_collection", out var pc) && pc.ValueKind == JsonValueKind.Object)
+        {
+            pauseBehaviour = Str(pc, "behavior");
+            pauseUntil = Long(pc, "resumes_at");
+        }
+        var schedule = r.TryGetProperty("schedule", out var sc) ? sc.ValueKind == JsonValueKind.String ? sc.GetString() : sc.ValueKind == JsonValueKind.Object ? Str(sc, "id") : null : null;
+        return (new Sub(
+            Str(r, "id") ?? subscription, Str(r, "status") ?? "", r.TryGetProperty("cancel_at_period_end", out var cape) && cape.ValueKind == JsonValueKind.True,
+            Long(r, "current_period_start") ?? (hasItem ? Long(item, "current_period_start") : null),
+            Long(r, "current_period_end") ?? (hasItem ? Long(item, "current_period_end") : null),
+            hasItem ? Str(item, "id") : null,
+            price.ValueKind == JsonValueKind.Object ? Str(price, "id") : null,
+            price.ValueKind == JsonValueKind.Object ? Str(price, "product") : null,
+            price.ValueKind == JsonValueKind.Object ? Long(price, "unit_amount") ?? 0 : 0,
+            price.ValueKind == JsonValueKind.Object ? Str(price, "recurring", "interval") ?? "month" : "month",
+            pauseBehaviour, pauseUntil, schedule,
+            int.TryParse(Str(r, "metadata", "seats"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var s) ? s : null,
+            Str(r, "metadata", "plan")), null);
+    }
+
+    private static string Day(long unix) =>
+        DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(DateTimeOffset.FromUnixTimeSeconds(unix).UtcDateTime, LicenceService.Uk)).ToString("d MMM yyyy", CultureInfo.GetCultureInfo("en-GB"));
+
+    /// <summary>The account's subscriptions, read from Stripe as they are now.</summary>
+    public async Task<(List<SubscriptionView> Items, string? Problem)> SubscriptionsAsync(string accountId, CancellationToken cancel)
+    {
+        var list = new List<SubscriptionView>();
+        if (Load() is not { } c) return (list, null);
+        foreach (var l in _licences.ForAccount(accountId))
+        {
+            if (Link("subscription", l.Id) is not { } sid) continue;
+            var (s, problem) = await ReadAsync(c, sid, cancel);
+            if (s is null) return (list, "Couldn't read your subscriptions from Stripe just now: " + problem);
+            list.Add(View(l, s));
+        }
+        return (list, null);
+    }
+
+    private static SubscriptionView View(Licence l, Sub s)
+    {
+        var plan = s.Interval == "year" ? "yearly" : "monthly";
+        var seats = l.TeamSeats;
+        var price = s.UnitAmount / 100m;
+        var paused = s.PauseBehaviour is not null;
+        var ended = s.Status is "canceled" or "incomplete_expired";
+        string? pending = null;
+        if (s.Seats is { } ms && ms != seats) pending = ms < seats ? $"Goes down to {ms} team members at the next payment." : null;
+        if (s.ScheduleId is not null && plan == "yearly") pending = (pending is null ? "" : pending + " ") + $"Moves to monthly when this year ends{(s.PeriodEnd is { } pe ? $" ({Day(pe)})" : "")}.";
+        var (status, text) = ended ? ("cancelled", "Cancelled")
+            : s.CancelAtEnd ? ("cancelling", s.PeriodEnd is { } ce ? $"Cancelled: ends {Day(ce)}" : "Cancelled at the end of this period")
+            : paused ? ("paused", s.PausesUntil is { } pu ? $"Paused until {Day(pu)}" : "Paused")
+            : s.Status is "past_due" or "unpaid" ? ("past_due", "Payment failed: update your card under Manage payments")
+            : ("active", "Active");
+        return new SubscriptionView(
+            l.Id, l.KeyHint, Products.NameOf(l.Product), plan, seats, price, status, text,
+            !ended && !s.CancelAtEnd && !paused && s.PeriodEnd is { } np ? Day(np) : null,
+            !ended && !s.CancelAtEnd && !paused ? price : null,
+            paused && s.PausesUntil is { } p2 ? Day(p2) : null,
+            pending,
+            CanPause: !ended && !paused && !s.CancelAtEnd && plan == "monthly" && s.ScheduleId is null,
+            CanResume: paused,
+            CanCancel: !ended && !s.CancelAtEnd,
+            CanKeep: !ended && s.CancelAtEnd,
+            CanUndoSwitch: s.ScheduleId is not null);
+    }
+
+    /// <summary>A change to one of the account's subscriptions. Returns what happened, or why not.</summary>
+    public async Task<(bool Ok, string Message)> ChangeAsync(string accountId, string licenceId, string action, int? seats, string? plan, int? months, CancellationToken cancel)
+    {
+        if (Load() is not { } c) return (false, "Online payments aren't switched on.");
+        var licence = _licences.ForAccount(accountId).FirstOrDefault(l => l.Id == licenceId);
+        if (licence is null || Link("subscription", licence.Id) is not { } sid) return (false, "That subscription isn't on your account.");
+        var (s, problem) = await ReadAsync(c, sid, cancel);
+        if (s is null) return (false, "Couldn't reach Stripe just now: " + problem);
+        if (s.Status is "canceled" or "incomplete_expired") return (false, "This subscription has ended. Pay for the licence again on the Licences tab.");
+        var current = s.Interval == "year" ? "yearly" : "monthly";
+        var path = "/v1/subscriptions/" + Uri.EscapeDataString(s.Id);
+
+        async Task<(bool, string)> Post(string what, string done, List<KeyValuePair<string, string>> form)
+        {
+            var r = await CallAsync(c.SecretKey, HttpMethod.Post, path, form, cancel);
+            if (r.Error is { } e)
+            {
+                _licences.Log(licence.Id, "subscription change failed", $"{what}: {e}");
+                return (false, e.Contains("card", StringComparison.OrdinalIgnoreCase) || e.Contains("payment", StringComparison.OrdinalIgnoreCase)
+                    ? "Your card was declined, so nothing was changed. Update it under Manage payments and try again."
+                    : "Stripe didn't make that change, so nothing was changed. Please try again later, or email ZonoSoft@outlook.com.");
+            }
+            _licences.Log(licence.Id, "subscription changed", what);
+            return (true, done);
+        }
+
+        // The subscription's item, priced for a plan and number of team members
+        List<KeyValuePair<string, string>> Priced(string toPlan, int toSeats) =>
+        [
+            new("items[0][id]", s.ItemId ?? ""),
+            new("items[0][price_data][currency]", "gbp"),
+            new("items[0][price_data][product]", s.ProductId ?? ""),
+            new("items[0][price_data][unit_amount]", Pence(CustomerService.Price(toPlan, toSeats))),
+            new("items[0][price_data][recurring][interval]", toPlan == "yearly" ? "year" : "month"),
+            new("metadata[plan]", toPlan),
+            new("metadata[seats]", toSeats.ToString(CultureInfo.InvariantCulture)),
+            new("metadata[pence]", Pence(CustomerService.Price(toPlan, toSeats)))
+        ];
+
+        switch (action)
+        {
+            case "seats":
+            {
+                var to = seats ?? 0;
+                if (to < CustomerService.IncludedTeamMembers) return (false, $"A licence includes at least {CustomerService.IncludedTeamMembers} team members.");
+                if (to > 10000) return (false, "For more than 10,000 team members, email ZonoSoft@outlook.com.");
+                if (s.ScheduleId is not null) return (false, "Undo the move to monthly first, then change the team members.");
+                if (to == licence.TeamSeats && (s.Seats ?? to) == to) return (false, "That's the number you have already.");
+                var price = CustomerService.Price(current, to);
+                if (to > licence.TeamSeats)
+                {
+                    // More team members: the difference for the rest of this period is charged now, and they're added at once
+                    var form = Priced(current, to);
+                    form.Add(new("proration_behavior", "always_invoice"));
+                    form.Add(new("payment_behavior", "error_if_incomplete"));
+                    var (ok, message) = await Post($"team members {licence.TeamSeats} → {to} now (difference charged)",
+                        $"Done: {to} team members from now. The difference for the rest of this {(current == "yearly" ? "year" : "month")} has been charged, then it's £{price:0.##} a {(current == "yearly" ? "year" : "month")}.", form);
+                    if (ok)
+                    {
+                        _licences.Update(licence.Id, null, null, null, to, null, false, null, null, null);
+                        SetLink("agreed", licence.Id, Pence(price));
+                    }
+                    return (ok, message);
+                }
+                else
+                {
+                    // Fewer: from the next payment (already paid for until then); the licence keeps its number until then
+                    var form = Priced(current, to);
+                    form.Add(new("proration_behavior", "none"));
+                    var (ok, message) = await Post($"team members {licence.TeamSeats} → {to} from the next payment",
+                        $"Done: from your next payment{(s.PeriodEnd is { } pe ? $" on {Day(pe)}" : "")} it's {to} team members at £{price:0.##} a {(current == "yearly" ? "year" : "month")}. You keep {licence.TeamSeats} until then.", form);
+                    if (ok) SetLink("agreed", licence.Id, Pence(price));
+                    return (ok, message);
+                }
+            }
+            case "plan":
+            {
+                if (plan is not ("monthly" or "yearly") || plan == current) return (false, "Choose the other plan.");
+                if (s.PauseBehaviour is not null) return (false, "Resume the subscription before changing the plan.");
+                if (s.CancelAtEnd) return (false, "Keep the subscription before changing the plan.");
+                if (plan == "yearly")
+                {
+                    // Monthly to yearly: starts now; what's left of this month is taken off the first year
+                    var form = Priced("yearly", licence.TeamSeats);
+                    form.Add(new("proration_behavior", "always_invoice"));
+                    form.Add(new("billing_cycle_anchor", "now"));
+                    form.Add(new("payment_behavior", "error_if_incomplete"));
+                    var (ok, message) = await Post("monthly → yearly now",
+                        $"Done: you're on the yearly plan from today at £{CustomerService.Price("yearly", licence.TeamSeats):0.##} a year, less what was left of this month.", form);
+                    if (ok)
+                    {
+                        _licences.Update(licence.Id, null, null, "yearly", null, null, false, null, null, null);
+                        SetLink("agreed", licence.Id, Pence(CustomerService.Price("yearly", licence.TeamSeats)));
+                    }
+                    return (ok, message);
+                }
+                // Yearly to monthly: the year already paid for runs out first, then monthly payments start (a schedule)
+                if (s.ScheduleId is not null) return (false, "The move to monthly is already arranged.");
+                if (s.PeriodStart is not { } ps || s.PeriodEnd is not { } end || s.PriceId is null) return (false, "Couldn't read this subscription's dates. Email ZonoSoft@outlook.com.");
+                var made = await CallAsync(c.SecretKey, HttpMethod.Post, "/v1/subscription_schedules", [new("from_subscription", s.Id)], cancel);
+                if (made.Error is { } me) { _licences.Log(licence.Id, "subscription change failed", "schedule: " + me); return (false, "Stripe didn't arrange that, so nothing was changed. Please try again later."); }
+                var scheduleId = Str(made.Json!.RootElement, "id")!;
+                var seatsNow = licence.TeamSeats.ToString(CultureInfo.InvariantCulture);
+                var monthly = Pence(CustomerService.Price("monthly", licence.TeamSeats));
+                var set = await CallAsync(c.SecretKey, HttpMethod.Post, "/v1/subscription_schedules/" + Uri.EscapeDataString(scheduleId),
+                [
+                    new("end_behavior", "release"),
+                    new("phases[0][start_date]", ps.ToString(CultureInfo.InvariantCulture)),
+                    new("phases[0][end_date]", end.ToString(CultureInfo.InvariantCulture)),
+                    new("phases[0][items][0][price]", s.PriceId),
+                    new("phases[0][items][0][quantity]", "1"),
+                    new("phases[1][items][0][price_data][currency]", "gbp"),
+                    new("phases[1][items][0][price_data][product]", s.ProductId ?? ""),
+                    new("phases[1][items][0][price_data][unit_amount]", monthly),
+                    new("phases[1][items][0][price_data][recurring][interval]", "month"),
+                    new("phases[1][items][0][quantity]", "1"),
+                    new("phases[1][iterations]", "1"),
+                    new("phases[1][metadata][plan]", "monthly"),
+                    new("phases[1][metadata][seats]", seatsNow),
+                    new("phases[1][metadata][pence]", monthly),
+                    new("phases[1][metadata][licence_id]", licence.Id),
+                    new("phases[1][proration_behavior]", "none")
+                ], cancel);
+                if (set.Error is { } se)
+                {
+                    await CallAsync(c.SecretKey, HttpMethod.Post, "/v1/subscription_schedules/" + Uri.EscapeDataString(scheduleId) + "/release", [], cancel);
+                    _licences.Log(licence.Id, "subscription change failed", "schedule phases: " + se);
+                    return (false, "Stripe didn't arrange that, so nothing was changed. Please try again later.");
+                }
+                SetLink("agreed", licence.Id, monthly);
+                _licences.Log(licence.Id, "subscription changed", $"yearly → monthly from {Day(end)}");
+                return (true, $"Done: your year runs to {Day(end)}, then it's £{CustomerService.Price("monthly", licence.TeamSeats):0.##} a month. You can undo this until then.");
+            }
+            case "undo-switch":
+            {
+                if (s.ScheduleId is not { } sch) return (false, "There's no plan change waiting.");
+                var r = await CallAsync(c.SecretKey, HttpMethod.Post, "/v1/subscription_schedules/" + Uri.EscapeDataString(sch) + "/release", [], cancel);
+                if (r.Error is { } e) { _licences.Log(licence.Id, "subscription change failed", "undo switch: " + e); return (false, "Stripe didn't make that change. Please try again later."); }
+                SetLink("agreed", licence.Id, Pence(CustomerService.Price(current, licence.TeamSeats)));
+                _licences.Log(licence.Id, "subscription changed", "move to monthly undone");
+                return (true, "Done: you're staying on the yearly plan.");
+            }
+            case "pause":
+            {
+                if (current != "monthly") return (false, "Only monthly subscriptions can be paused. A yearly plan can be moved to monthly first.");
+                if (s.PauseBehaviour is not null) return (false, "It's already paused.");
+                if (s.CancelAtEnd) return (false, "This subscription is cancelled; keep it first if you'd like to pause instead.");
+                var form = new List<KeyValuePair<string, string>> { new("pause_collection[behavior]", "void") };
+                var m = Math.Clamp(months ?? 0, 0, 3);
+                if (m > 0 && s.PeriodEnd is { } pe)
+                    form.Add(new("pause_collection[resumes_at]", DateTimeOffset.FromUnixTimeSeconds(pe).AddMonths(m).ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture)));
+                return await Post(m > 0 ? $"paused for {m} month{(m == 1 ? "" : "s")}" : "paused until resumed",
+                    $"Paused: no more payments{(m > 0 ? $" for {m} month{(m == 1 ? "" : "s")}" : " until you resume")}. ZonoSoft HR keeps working until {(licence.Expires is { } ex ? ex.AddDays(-1).ToString("d MMM yyyy", CultureInfo.GetCultureInfo("en-GB")) : "the end of the paid month")}, then it's read-only until you resume.", form);
+            }
+            case "resume":
+                if (s.PauseBehaviour is null) return (false, "It isn't paused.");
+                return await Post("resumed", "Resumed: monthly payments start again from the next payment date.", [new("pause_collection", "")]);
+            case "cancel":
+                if (s.CancelAtEnd) return (false, "It's already cancelled.");
+                if (s.ScheduleId is { } sched)
+                    await CallAsync(c.SecretKey, HttpMethod.Post, "/v1/subscription_schedules/" + Uri.EscapeDataString(sched) + "/release", [], cancel);
+                return await Post("cancelled at the end of the period",
+                    $"Cancelled: there are no more payments, and the licence works until {(s.PeriodEnd is { } ce ? Day(ce) : "the end of what's paid")}. You can keep it until then.",
+                    [new("cancel_at_period_end", "true")]);
+            case "keep":
+                if (!s.CancelAtEnd) return (false, "It isn't cancelled.");
+                return await Post("cancellation undone", "Kept: your subscription carries on as before.", [new("cancel_at_period_end", "false")]);
+            default:
+                return (false, "That isn't something that can be changed here.");
+        }
+    }
+
+    private static string Pence(decimal pounds) => ((long)Math.Round(pounds * 100m)).ToString(CultureInfo.InvariantCulture);
 
     // ---------- Stripe API ----------
 
