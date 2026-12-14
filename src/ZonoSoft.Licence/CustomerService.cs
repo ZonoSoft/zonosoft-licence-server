@@ -20,7 +20,7 @@ public sealed record BuyRequest(string? LicenceId, string? Plan, int? TeamSeats,
 /// <summary>The terms customers agree to (the date on zonosoft.co.uk/terms).</summary>
 public static class Terms
 {
-    public const string Version = "2 December 2026";
+    public const string Version = "14 December 2026";
 }
 public sealed record StripeKeyRequest(string? SecretKey);
 
@@ -30,40 +30,87 @@ public sealed record StripeKeyRequest(string? SecretKey);
 /// </summary>
 public sealed class CustomerService(CustomerStore customers, LicenceStore licences, LicenceService licensing, Secrets secrets, Payments payments)
 {
-    public const int IncludedTeamMembers = 5;
+    /// <summary>Every business gets this many team members free, for good (from 14 December 2026).</summary>
+    public const int FreeTeamMembers = 10;
+
+    /// <summary>The fewest team members a paid plan can be for (up to <see cref="FreeTeamMembers"/> is free).</summary>
+    public const int MinPaidTeamMembers = FreeTeamMembers + 1;
+
+    /// <summary>Older code's name for the fewest team members a licence is made for.</summary>
+    public const int IncludedTeamMembers = 1;
 
     /// <summary>Team members after the first 50 cost less (£1.50 a month or £15 a year each, from 2 December 2026).</summary>
     public const int VolumeFrom = 50;
     public const int TrialDays = 30;
     public const int TrialTeamMembers = 50;
 
+    /// <summary>
+    /// The price: the first 10 team members are free; then £2 a month (£20 a year) each up to 50, then £1.50 (£15) each.
+    /// There's no base fee.
+    /// </summary>
     public static decimal Price(string plan, int seats)
     {
-        var extra = Math.Max(0, seats - IncludedTeamMembers);
-        var standard = Math.Min(extra, VolumeFrom - IncludedTeamMembers);
+        var extra = Math.Max(0, seats - FreeTeamMembers);
+        var standard = Math.Min(extra, VolumeFrom - FreeTeamMembers);
         var volume = extra - standard;
         return plan switch
         {
-            "yearly" => 120m + 20m * standard + 15m * volume,
-            "monthly" => 12m + 2m * standard + 1.5m * volume,
+            "yearly" => 20m * standard + 15m * volume,
+            "monthly" => 2m * standard + 1.5m * volume,
             _ => 0m
         };
     }
 
     /// <summary>
-    /// A 30-day free trial, started by the business itself in the portal: a demo key for its account. One per
-    /// account and per email address, and only for an account that hasn't had a licence.
+    /// What a licence gives today. A paid plan or a trial whose date has passed (cancelled, paused or not renewed)
+    /// carries on as the free plan, with up to 10 team members, instead of becoming read-only.
+    /// </summary>
+    public static Licence Effective(Licence l, DateOnly today) =>
+        l.Status == "active" && l.Plan is "monthly" or "yearly" or "demo" && l.Expires is { } e && today > e
+            ? l with { Plan = "free", TeamSeats = FreeTeamMembers, Expires = null }
+            : l.Plan == "free" ? l with { TeamSeats = Math.Max(l.TeamSeats, FreeTeamMembers), Expires = null }
+            : l;
+
+    /// <summary>True when a paid plan or trial has ended and the licence carries on as the free plan.</summary>
+    public static bool Lapsed(Licence l, DateOnly today) => l.Plan != "free" && Effective(l, today).Plan == "free";
+
+    /// <summary>
+    /// The free plan, taken by the business itself in the portal: a key for up to 10 team members that never ends.
+    /// One per account (an account that already has a licence or trial carries on with that).
+    /// </summary>
+    public (string? Key, string? Problem) StartFree(string accountId)
+    {
+        var account = customers.GetAccount(accountId)!;
+        if (licences.ForAccount(accountId).Any(l => l.Status != "revoked"))
+            return (null, "Your account already has a licence. Its key is shown below.");
+        var (licence, key) = licences.Create(account.BusinessName, "", "free", FreeTeamMembers, null, 1, "Free plan (portal)",
+            accountId: accountId, secrets: secrets);
+        licences.Log(licence.Id, "free plan", $"{FreeTeamMembers} team members · account {accountId} · terms of {Terms.Version}");
+        return (key, null);
+    }
+
+    /// <summary>
+    /// A 30-day free trial with up to 50 team members, started by the business itself in the portal. One per account and
+    /// per email address. An account on the free plan tries it on the same key, which goes back to the free plan after.
     /// </summary>
     public (string? Key, string? Problem) StartTrial(string accountId)
     {
         var account = customers.GetAccount(accountId)!;
-        if (licences.ForAccount(accountId).Count > 0)
-            return (null, "Your account already has a licence or trial, so a free trial isn't available. Choose a plan below instead.");
+        var mine = licences.ForAccount(accountId).Where(l => l.Status != "revoked").ToList();
+        var free = mine.Count == 1 && mine[0].Plan == "free" ? mine[0] : null;
+        if (mine.Count > 0 && free is null)
+            return (null, "Your account already has a licence or has had a trial, so a free trial isn't available. Choose a plan below instead.");
         var email = account.Email.Trim();
         if (email.Length > 0 && licences.All().Any(l => l.Plan == "demo" && l.AccountId is { } other && other != accountId
                 && customers.GetAccount(other) is { } o && string.Equals(o.Email.Trim(), email, StringComparison.OrdinalIgnoreCase)))
             return (null, "A free trial has already been used with this email address. Choose a plan below, or email ZonoSoft@outlook.com.");
         var last = LicenceService.UkToday(DateTime.UtcNow).AddDays(TrialDays - 1);
+        if (free is not null)
+        {
+            licences.Update(free.Id, null, null, "demo", TrialTeamMembers, last, false, null, null, null);
+            licences.Log(free.Id, "trial started", $"{TrialDays} days to {last:yyyy-MM-dd} on the free plan's key · account {accountId} · terms of {Terms.Version}");
+            return (licences.KeyOf(free.Id, secrets), null);
+        }
         var (licence, key) = licences.Create(account.BusinessName, "", "demo", TrialTeamMembers, last, 1, $"{TrialDays}-day free trial (portal)",
             accountId: accountId, secrets: secrets);
         licences.Log(licence.Id, "trial started", $"{TrialDays} days to {last:yyyy-MM-dd} · account {accountId} · terms of {Terms.Version}");
@@ -87,8 +134,7 @@ public sealed class CustomerService(CustomerStore customers, LicenceStore licenc
         // The first token after paying, once only. The business id alone is not enough to get another token, rename
         // the business or take over its activation: an activated copy uses its token to refresh.
         // (If that reply is lost, the licence key from the portal activates the app instead.)
-        if (licence.Status != "pending" && !licences.IsActive(licence.Id, installId) &&
-            licences.Activate(licence, installId, business, LicenceStore.DeviceLabel(r.Platform), Clip(r.Platform, 20), Clip(r.AppVersion, 20)))
+        if (licence.Status == "active" && licences.TakeFirstToken(licence.Id, installId))
             token = licensing.Token(licence, installId, business, r.Nonce, r.AppVersion);
         var account = licence.AccountId is { } id ? customers.GetAccount(id) : null;
         return (200, new { ok = true, registered = account is not null, username = account?.Username, licenceStatus = licence.Status, token });
@@ -132,8 +178,11 @@ public sealed class CustomerService(CustomerStore customers, LicenceStore licenc
         var phone = Clip(r.Phone, 30);
         var username = Clip(r.Username, 120);
         var password = r.Password ?? "";
-        var plan = r.Plan is "yearly" ? "yearly" : "monthly";
-        var seats = Math.Clamp(r.TeamSeats ?? IncludedTeamMembers, IncludedTeamMembers, 10000);
+        var seats = Math.Clamp(r.TeamSeats ?? FreeTeamMembers, 1, 10000);
+        // Up to 10 team members is free: the licence starts straight away, with nothing to pay
+        var free = seats <= FreeTeamMembers;
+        var plan = free ? "free" : r.Plan is "yearly" ? "yearly" : "monthly";
+        if (free) seats = FreeTeamMembers;
 
         if (CheckDetails(business, contact, email, dial, phone) is { } problem) return (400, new { ok = false, error = "bad_details", message = problem });
         if (username.Length < 3 || username.Any(char.IsWhiteSpace)) return (400, new { ok = false, error = "bad_username", message = "Choose a username of at least 3 characters, without spaces (your email address works)." });
@@ -158,9 +207,18 @@ public sealed class CustomerService(CustomerStore customers, LicenceStore licenc
         }
         else
             account = customers.CreateAccount(username, password, business, contact, email, "", "");
-        var (licence, _) = licences.Create(business, "", plan, seats, null, 1, "Registered from the app", status: "pending", accountId: account.Id, secrets: secrets);
+        var (licence, _) = licences.Create(business, "", plan, seats, null, 1, "Registered from the app", status: free ? "active" : "pending",
+            accountId: account.Id, secrets: secrets);
         licences.Activate(licence, installId, business, LicenceStore.DeviceLabel(r.Platform), Clip(r.Platform, 20), Clip(r.AppVersion, 20));
         licences.Log(licence.Id, "registered", $"{business} · {plan} · {seats} team members · account {account.Id}");
+        if (free)
+            return (200, new
+            {
+                ok = true,
+                message = $"Registered. Your free licence for up to {FreeTeamMembers} team members has started: the app picks it up by itself in a moment. " +
+                          "Sign in at zonosoft.co.uk/portal (with your username and password) to see your licence key, or to add more team members later.",
+                username
+            });
         var price = Price(plan, seats).ToString("0.##", CultureInfo.InvariantCulture);
         return (200, new
         {
@@ -247,22 +305,26 @@ public sealed class CustomerService(CustomerStore customers, LicenceStore licenc
             a.Username, a.BusinessName, a.ContactName, a.Email,
             created = a.CreatedUtc,
             payOnline = payments.Enabled,
-            canTrial = licences.ForAccount(accountId).Count == 0,
+            canTrial = licences.ForAccount(accountId) is var all && (all.Count == 0 || all.Count(l => l.Status != "revoked") == 1 && all.All(l => l.Plan == "free" || l.Status == "revoked")),
+            canFree = licences.ForAccount(accountId).All(l => l.Status == "revoked"),
             trialDays = TrialDays,
+            freeTeamMembers = FreeTeamMembers,
             manageBilling = payments.Enabled && payments.HasCustomer(accountId),
-            licences = licences.ForAccount(accountId).Select(l => new
+            licences = licences.ForAccount(accountId).Select(stored => (Stored: stored, L: Effective(stored, LicenceService.UkToday(DateTime.UtcNow)))).Select(x => new
             {
-                l.Id,
+                x.L.Id,
                 // The key is shown once the licence has been paid for
-                key = l.Status == "pending" ? null : licences.KeyOf(l.Id, secrets),
-                subscription = payments.HasSubscription(l.Id),
-                l.KeyHint,
-                l.Plan,
-                l.TeamSeats,
-                paidUntil = l.Expires?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
-                status = l.Status == "active" && l.Expires is { } e && LicenceService.UkToday(DateTime.UtcNow) > e ? "expired" : l.Status,
-                price = Price(l.Plan, l.TeamSeats),
-                usedOn = licences.Activations(l.Id, includeReleased: false).Select(x => new { x.BusinessName, x.DeviceName, x.Platform, x.AppVersion, x.LastSeenUtc })
+                key = x.L.Status == "pending" ? null : licences.KeyOf(x.L.Id, secrets),
+                subscription = payments.HasSubscription(x.L.Id),
+                x.L.KeyHint,
+                x.L.Plan,
+                x.L.TeamSeats,
+                paidUntil = x.L.Expires?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                status = x.L.Status == "active" && x.L.Expires is { } e && LicenceService.UkToday(DateTime.UtcNow) > e ? "expired" : x.L.Status,
+                // A paid plan or trial that ended and carries on free ("monthly", "yearly" or "demo")
+                lapsedFrom = x.L.Plan == "free" && x.Stored.Plan != "free" ? x.Stored.Plan : null,
+                price = Price(x.L.Plan, x.L.TeamSeats),
+                usedOn = licences.Activations(x.L.Id, includeReleased: false).Select(x => new { x.BusinessName, x.DeviceName, x.Platform, x.AppVersion, x.LastSeenUtc })
             })
         };
     }
@@ -276,12 +338,15 @@ public sealed class CustomerService(CustomerStore customers, LicenceStore licenc
         var account = customers.GetAccount(accountId)!;
         var mine = licences.ForAccount(accountId);
         var plan = r.Plan is "yearly" ? "yearly" : "monthly";
-        var seats = Math.Clamp(r.TeamSeats ?? IncludedTeamMembers, IncludedTeamMembers, 10000);
-        // Buying after (or during) the free trial keeps the trial's key, so the app carries on without a new key.
-        // The licence is only changed once the payment arrives (from what the checkout was for).
+        var seats = Math.Clamp(r.TeamSeats ?? MinPaidTeamMembers, 1, 10000);
+        if (seats < MinPaidTeamMembers)
+            return (null, $"Up to {FreeTeamMembers} team members is free, so there's nothing to pay. Use the free plan's key in ZonoSoft HR.");
+        // Buying on the free plan, or after (or during) the free trial, keeps that key, so the app carries on without a
+        // new key. The licence is only changed once the payment arrives (from what the checkout was for).
+        static bool Starter(Licence l) => l.Plan is "demo" or "free";
         var trial = r.LicenceId is { Length: > 0 } tid
-            ? mine.FirstOrDefault(l => l.Id == tid && l.Plan == "demo")
-            : mine.Where(l => l.Plan == "demo" && l.Status != "revoked").FirstOrDefault(_ => !mine.Any(o => o.Plan != "demo" && o.Status != "revoked"));
+            ? mine.FirstOrDefault(l => l.Id == tid && Starter(l))
+            : mine.Where(l => Starter(l) && l.Status != "revoked").FirstOrDefault(_ => !mine.Any(o => !Starter(o) && o.Status != "revoked"));
         if (trial is not null) return (trial with { Plan = plan, TeamSeats = seats }, null);
         if (r.LicenceId is { Length: > 0 } id)
         {

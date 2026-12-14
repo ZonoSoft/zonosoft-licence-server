@@ -73,6 +73,8 @@ public sealed class LicenceStore
         AddColumn(c, "licences", "key_enc", "TEXT NOT NULL DEFAULT ''");
         // v7: which ZonoSoft software the licence is for
         AddColumn(c, "licences", "product", "TEXT NOT NULL DEFAULT 'zonosoft-hr'");
+        // Whether the app registered for this business has had its first token (installs from before already had one)
+        if (AddColumn(c, "activations", "token_sent", "INTEGER NOT NULL DEFAULT 0")) Exec(c, "UPDATE activations SET token_sent = 1;");
         // v8: Shifenza was renamed ZonoSoft HR (v0.39.0): its licences carry the new id
         Exec(c, "UPDATE licences SET product = 'zonosoft-hr' WHERE product = 'shifenza';");
         // v9: a portal account's licences are looked up by account
@@ -191,11 +193,28 @@ public sealed class LicenceStore
         return cmd.ExecuteNonQuery();
     }
 
-    private static void AddColumn(SqliteConnection c, string table, string column, string type)
+    /// <summary>Adds a column if it isn't there yet. True when it was added.</summary>
+    private static bool AddColumn(SqliteConnection c, string table, string column, string type)
     {
         using var cmd = c.CreateCommand();
         cmd.CommandText = $"SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = '{column}';";
-        if ((long)cmd.ExecuteScalar()! == 0) Exec(c, $"ALTER TABLE {table} ADD COLUMN {column} {type};");
+        if ((long)cmd.ExecuteScalar()! != 0) return false;
+        Exec(c, $"ALTER TABLE {table} ADD COLUMN {column} {type};");
+        return true;
+    }
+
+    /// <summary>
+    /// Marks the business's first token as sent. True only the first time, so the business id alone gets one token
+    /// (after that the app refreshes with its token).
+    /// </summary>
+    public bool TakeFirstToken(string licenceId, string installId)
+    {
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "UPDATE activations SET token_sent = 1 WHERE licence_id = $l AND install_id = $i AND released = 0 AND token_sent = 0;";
+        cmd.Parameters.AddWithValue("$l", licenceId);
+        cmd.Parameters.AddWithValue("$i", installId);
+        return cmd.ExecuteNonQuery() > 0;
     }
 
     private SqliteConnection Open()

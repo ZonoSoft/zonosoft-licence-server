@@ -207,7 +207,7 @@ public sealed class Payments
     {
         if (Load() is not { WebhookSecret: not null } c) return (null, "Online payment isn't available yet. Email ZonoSoft@outlook.com and we'll tell you how to pay.");
         var price = CustomerService.Price(licence.Plan, licence.TeamSeats);
-        if (price <= 0) return (null, "This licence doesn't have a price. Email ZonoSoft@outlook.com.");
+        if (price <= 0) return (null, $"Up to {CustomerService.FreeTeamMembers} team members is free, so there's nothing to pay.");
 
         var customer = Link("customer", account.Id);
         if (customer is null)
@@ -397,7 +397,7 @@ public sealed class Payments
             var lic0 = _licences.Get(licenceId)!;
             var metaPlan = Str(r, "metadata", "plan");
             var plan = metaPlan is "monthly" or "yearly" ? metaPlan : lic0.Plan;
-            var seats = int.TryParse(Str(r, "metadata", "seats"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var st) && st >= CustomerService.IncludedTeamMembers ? st : lic0.TeamSeats;
+            var seats = int.TryParse(Str(r, "metadata", "seats"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var st) && st >= CustomerService.MinPaidTeamMembers ? st : lic0.TeamSeats;
             if (plan != lic0.Plan || seats != lic0.TeamSeats)
             {
                 _licences.Update(licenceId, null, null, plan, seats, null, false, null, null, null);
@@ -542,7 +542,9 @@ public sealed class Payments
             case "seats":
             {
                 var to = seats ?? 0;
-                if (to < CustomerService.IncludedTeamMembers) return (false, $"A licence includes at least {CustomerService.IncludedTeamMembers} team members.");
+                if (to < CustomerService.MinPaidTeamMembers)
+                    return (false, $"Up to {CustomerService.FreeTeamMembers} team members is free. To go down to {CustomerService.FreeTeamMembers} or fewer, cancel the subscription: " +
+                                   $"when what you've paid for ends, you carry on free with up to {CustomerService.FreeTeamMembers} team members.");
                 if (to > 10000) return (false, "For more than 10,000 team members, email ZonoSoft@outlook.com.");
                 if (s.ScheduleId is not null) return (false, "Undo the move to monthly first, then change the team members.");
                 if (to == licence.TeamSeats && (s.Seats ?? to) == to) return (false, "That's the number you have already.");
@@ -650,7 +652,7 @@ public sealed class Payments
                 if (m > 0 && s.PeriodEnd is { } pe)
                     form.Add(new("pause_collection[resumes_at]", DateTimeOffset.FromUnixTimeSeconds(pe).AddMonths(m).ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture)));
                 return await Post(m > 0 ? $"paused for {m} month{(m == 1 ? "" : "s")}" : "paused until resumed",
-                    $"Paused: no more payments{(m > 0 ? $" for {m} month{(m == 1 ? "" : "s")}" : " until you resume")}. ZonoSoft HR keeps working until {(licence.Expires is { } ex ? ex.AddDays(-1).ToString("d MMM yyyy", CultureInfo.GetCultureInfo("en-GB")) : "the end of the paid month")}, then it's read-only until you resume.", form);
+                    $"Paused: no more payments{(m > 0 ? $" for {m} month{(m == 1 ? "" : "s")}" : " until you resume")}. ZonoSoft HR keeps working until {(licence.Expires is { } ex ? ex.AddDays(-1).ToString("d MMM yyyy", CultureInfo.GetCultureInfo("en-GB")) : "the end of the paid month")}, then it carries on free with up to {CustomerService.FreeTeamMembers} team members until you resume.", form);
             }
             case "resume":
                 if (s.PauseBehaviour is null) return (false, "It isn't paused.");

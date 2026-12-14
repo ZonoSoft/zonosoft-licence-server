@@ -169,13 +169,14 @@
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const day = s => s ? new Date(s).toLocaleDateString("en-GB", { day:"numeric", month:"long", year:"numeric" }) : "";
-// The price: £12 a month (£120 a year) with 5 team members, then £2 (£20) each up to 50, then £1.50 (£15) each
+// The price: the first 10 team members are free; then £2 a month (£20 a year) each up to 50, then £1.50 (£15) each
+const FREE = 10;
 const priceOf = (plan, seats) => {
-  const extra = Math.max(0, seats - 5), standard = Math.min(extra, 45), volume = extra - standard;
-  return plan === "yearly" ? 120 + 20 * standard + 15 * volume : 12 + 2 * standard + 1.5 * volume;
+  const extra = Math.max(0, seats - FREE), standard = Math.min(extra, 50 - FREE), volume = extra - standard;
+  return plan === "yearly" ? 20 * standard + 15 * volume : 2 * standard + 1.5 * volume;
 };
 const money = n => "£" + Number(n).toFixed(Number(n) % 1 ? 2 : 0);
-const planName = p => ({ monthly:"Monthly", yearly:"Yearly", lifetime:"Lifetime", trial:"Extended trial", demo:"Free trial" })[p] || p;
+const planName = p => ({ monthly:"Monthly", yearly:"Yearly", lifetime:"Lifetime", trial:"Extended trial", demo:"Free trial", free:"Free" })[p] || p;
 const statusName = s => ({ active:"Active", pending:"Waiting for payment", expired:"Expired", revoked:"Cancelled" })[s] || s;
 
 
@@ -228,18 +229,28 @@ async function load() {
   $("uName").textContent = me.username;
   $("dBusiness").value = me.businessName; $("dContact").value = me.contactName; $("dEmail").value = me.email;
 
-  const payable = l => me.payOnline && l.plan !== "demo" && (l.status === "pending" || l.status === "expired");
+  const payable = l => me.payOnline && l.plan !== "demo" && l.plan !== "free" && l.price > 0 && (l.status === "pending" || l.status === "expired");
   const payButton = l => payable(l)
     ? `<p><button class="primary" type="button" data-pay="${esc(l.id)}">Pay ${money(l.price)} by card or PayPal</button></p>` : "";
   const buyForm = (licenceId, button) => `<form id="buyForm" data-licence="${esc(licenceId || "")}">
       <div class="grid">
         <div><label for="bPlan">Plan</label><select id="bPlan"><option value="monthly">Monthly</option><option value="yearly">Yearly (2 months free)</option></select></div>
-        <div><label for="bSeats">Team members</label><input id="bSeats" type="number" min="5" max="10000" step="1" value="5" required></div>
+        <div><label for="bSeats">Team members</label><input id="bSeats" type="number" min="11" max="10000" step="1" value="11" required></div>
       </div>
       <p class="muted" id="bPrice"></p>
       <p><button class="primary" type="submit">${button}</button></p>
     </form>`;
   const isTrial = l => l.plan === "demo";
+  const isFree = l => l.plan === "free";
+  const starter = l => isTrial(l) || isFree(l);
+  const trialBox = `<section class="trial">
+      <h3 style="margin:0 0 6px">Try it with up to 50 team members, free for ${me.trialDays} days</h3>
+      <p>For bigger teams: every feature, on all your devices. No card needed. When the trial ends you carry on free with up to ${FREE}.</p>
+      <label class="agree"><input type="checkbox" id="trialOk">
+        <span>I'm trying this for my business (not as a consumer) and I agree to the <a href="/terms" target="_blank" rel="noopener">terms</a>.</span></label>
+      <p><button type="button" id="startTrial">Start my free trial</button></p>
+    </section>`;
+  const lapsedName = p => ({ demo: "free trial", monthly: "monthly plan", yearly: "yearly plan" })[p] || "plan";
   $("licences").innerHTML = me.licences.length ? me.licences.map(l => `
     ${l.key
       ? `<div class="key"><span>${esc(l.key)}</span><button type="button" data-copy="${esc(l.key)}">Copy</button></div>`
@@ -248,27 +259,30 @@ async function load() {
         : `<div class="key"><span>ZSFT-…-${esc(l.keyHint)}</span></div>`}
     <dl>
       <dt>Status</dt><dd><span class="pill ${esc(l.status)}">${esc(isTrial(l) ? (l.status === "expired" ? "Trial ended" : "Free trial") : statusName(l.status))}</span></dd>
-      <dt>Plan</dt><dd>${esc(planName(l.plan))} · ${l.teamSeats} team members${l.price ? ` · ${money(l.price)} a ${l.plan === "yearly" ? "year" : "month"}` : ""}</dd>
-      <dt>${isTrial(l) ? "Trial ends" : "Paid until"}</dt><dd>${l.paidUntil ? day(l.paidUntil) : (l.status === "pending" ? "Not paid yet" : "No end date")}</dd>
+      <dt>Plan</dt><dd>${esc(planName(l.plan))} · ${isFree(l) ? `up to ${l.teamSeats}` : l.teamSeats} team members${l.price ? ` · ${money(l.price)} a ${l.plan === "yearly" ? "year" : "month"}` : isFree(l) ? " · £0" : ""}</dd>
+      <dt>${isTrial(l) ? "Trial ends" : "Paid until"}</dt><dd>${l.paidUntil ? day(l.paidUntil) : (l.status === "pending" ? "Not paid yet" : isFree(l) ? "Free for good" : "No end date")}</dd>
       <dt>Used on</dt><dd>${l.usedOn.length ? l.usedOn.map(u => `${esc(u.businessName || u.deviceName)} <span class="muted">(${esc(u.platform)} ${esc(u.appVersion)}, last checked ${day(u.lastSeenUtc)})</span>`).join("<br>") : "Not in use"}</dd>
     </dl>
-    ${isTrial(l) ? `<p class="note">${l.status === "expired"
-        ? "Your free trial has ended, so ZonoSoft HR is read-only. Nothing has been deleted: choose a plan to carry on with the same key."
-        : `Enter the key in ZonoSoft HR: Settings, then Licence. The trial ends at the end of ${day(l.paidUntil)}. Choose a plan before then to carry on with the same key; nothing is taken until you do.`}</p>
-      ${me.payOnline && !me.licences.some(o => !isTrial(o) && o.status !== "revoked") ? buyForm(l.id, "Buy now: keeps this key") : ""}` : ""}
+    ${isTrial(l) ? `<p class="note">Enter the key in ZonoSoft HR: Settings, then Licence. The trial ends at the end of ${day(l.paidUntil)}. ` +
+        `After that you carry on free with up to ${FREE} team members, on the same key. To keep more than ${FREE}, choose a plan; nothing is taken until you do.</p>` : ""}
+    ${isFree(l) ? `<p class="note">${l.lapsedFrom ? `Your ${lapsedName(l.lapsedFrom)} has ended, so you're on the free plan. Nothing has been deleted. ` : ""}` +
+        `Free for good with up to ${FREE} team members, with every feature. Enter the key in ZonoSoft HR: Settings, then Licence. ` +
+        `Need more than ${FREE}? Add team members below and keep this key: you only pay for each one above ${FREE}.</p>` +
+        (me.canTrial && !l.lapsedFrom ? trialBox : "") : ""}
+    ${starter(l) && me.payOnline && !me.licences.some(o => !starter(o) && o.status !== "revoked") ? buyForm(l.id, "Add team members: keeps this key") : ""}
     ${!isTrial(l) && l.status === "pending" ? `<p class="note">Your licence starts as soon as you've paid. ${l.usedOn.length
         ? "ZonoSoft HR picks it up by itself — there's nothing to type in."
         : "Then enter the key in ZonoSoft HR: Settings, then Licence."}</p>` : ""}
     ${!isTrial(l) && l.status === "expired" ? `<p class="note">This licence has run out, so ZonoSoft HR is read-only. Pay to carry on; the app picks it up by itself.</p>` : ""}
     ${!l.key && l.status !== "pending" ? `<p class="muted">The full key isn't shown for licences made before the portal opened. Contact us for a new key if you need it.</p>` : ""}
     ${payButton(l)}
-  `).join("<hr>") : (me.canTrial ? `<section class="trial">
-      <h3 style="margin:0 0 6px">Try it free for ${me.trialDays} days</h3>
-      <p>Every feature, up to 50 team members, on all your devices. No card needed, and nothing is taken when the trial ends.</p>
-      <label class="agree"><input type="checkbox" id="trialOk">
-        <span>I'm trying this for my business (not as a consumer) and I agree to the <a href="/terms" target="_blank" rel="noopener">terms</a>.</span></label>
-      <p><button class="primary" type="button" id="startTrial">Start my free trial</button></p>
-    </section><hr>` : "") + (me.payOnline ? `<p><strong>${me.canTrial ? "Or buy now." : "No licence yet."}</strong> Choose a plan and pay online, then enter the key in ZonoSoft HR (Settings, then Licence).</p>
+  `).join("<hr>") : (me.canFree ? `<section class="trial">
+      <h3 style="margin:0 0 6px">Free for up to ${FREE} team members</h3>
+      <p>Every feature, on all your devices, for good. No card needed. Add more team members whenever you need them: £2 a month for each one above ${FREE}.</p>
+      <label class="agree"><input type="checkbox" id="freeOk">
+        <span>It's for my business (not for me as a consumer) and I agree to the <a href="/terms" target="_blank" rel="noopener">terms</a>.</span></label>
+      <p><button class="primary" type="button" id="startFree">Get my free licence</button></p>
+    </section><hr>` : "") + (me.canTrial ? trialBox + "<hr>" : "") + (me.payOnline ? `<p><strong>More than ${FREE} team members?</strong> Choose a plan and pay online, then enter the key in ZonoSoft HR (Settings, then Licence).</p>
     ${buyForm("", "Pay by card or PayPal")}` : `<p><strong>No licence yet.</strong></p>
     <ol class="muted" style="padding-left:1.2em">
       <li><a href="/software">Download ZonoSoft HR</a>.</li>
@@ -285,9 +299,9 @@ async function load() {
   }
   if ($("buyForm")) {
     const price = () => {
-      const seats = Math.max(5, parseInt($("bSeats").value || "5", 10) || 5), yearly = $("bPlan").value === "yearly";
+      const seats = Math.max(FREE + 1, parseInt($("bSeats").value || "11", 10) || 11), yearly = $("bPlan").value === "yearly";
       $("bPrice").textContent = `${money(priceOf(yearly ? "yearly" : "monthly", seats))} a ${yearly ? "year" : "month"} for ${seats} team members ` +
-        `(5 included; then ${yearly ? "£20 a year" : "£2 a month"} each up to 50, and ${yearly ? "£15 a year" : "£1.50 a month"} each after that).`;
+        `(the first ${FREE} are free; then ${yearly ? "£20 a year" : "£2 a month"} each up to 50, and ${yearly ? "£15 a year" : "£1.50 a month"} each after that).`;
     };
     $("bPlan").onchange = price; $("bSeats").oninput = price; price();
     $("buyForm").onsubmit = e => {
@@ -297,13 +311,21 @@ async function load() {
       pay(body);
     };
   }
+  if ($("startFree")) $("startFree").onclick = async () => {
+    if (!$("freeOk").checked) { flash("Please tick the box to confirm it's for your business and you agree to the terms.", true); $("freeOk").focus(); return; }
+    $("startFree").disabled = true;
+    const j = await call("/free", { forBusiness: true });
+    if (!j.ok) { $("startFree").disabled = false; flash(j.message || "Couldn't make the free licence.", true); return; }
+    await load();
+    flash("Your free licence is ready. Copy the key below and enter it in ZonoSoft HR: Settings, then Licence.");
+  };
   if ($("startTrial")) $("startTrial").onclick = async () => {
     if (!$("trialOk").checked) { flash("Please tick the box to confirm it's for your business and you agree to the terms.", true); $("trialOk").focus(); return; }
     $("startTrial").disabled = true;
     const j = await call("/trial", { forBusiness: true });
     if (!j.ok) { $("startTrial").disabled = false; flash(j.message || "Couldn't start the trial.", true); return; }
     await load();
-    flash("Your free trial has started. Copy the key below and enter it in ZonoSoft HR: Settings, then Licence.");
+    flash("Your free trial has started. Enter the key below in ZonoSoft HR (Settings, then Licence), or press Check now there if it's already in.");
   };
 
   const due = me.licences.find(l => l.status === "pending" || l.status === "expired") || me.licences[0];
@@ -325,7 +347,7 @@ async function load() {
 }
 
 // ---------- Subscriptions ----------
-const price = (plan, seats) => priceOf(plan, Math.max(5, seats));
+const price = (plan, seats) => priceOf(plan, Math.max(FREE + 1, seats));
 const per = plan => plan === "yearly" ? "year" : "month";
 let subs = [];
 
@@ -352,8 +374,9 @@ function subCard(s) {
       ${when}
       ${s.pendingChange ? `<dt>Coming up</dt><dd>${esc(s.pendingChange)}</dd>` : ""}
     </dl>
-    ${s.status === "paused" ? `<p class="note" style="margin-top:12px">No payments are taken while paused. ZonoSoft HR keeps working until the end of the month you've paid for, then it's read-only (nothing is lost) until you resume.</p>` : ""}
-    ${s.status === "cancelling" ? `<p class="note" style="margin-top:12px">There are no more payments. Changed your mind? Keep the subscription and it carries on as before.</p>` : ""}
+    ${s.status === "paused" ? `<p class="note" style="margin-top:12px">No payments are taken while paused. ZonoSoft HR keeps working until the end of the month you've paid for. Then it carries on free with up to ${FREE} team members (nothing is lost) until you resume.</p>` : ""}
+    ${s.status === "cancelling" ? `<p class="note" style="margin-top:12px">There are no more payments. When what you've paid for ends, you carry on free with up to ${FREE} team members. Changed your mind? Keep the subscription and it carries on as before.</p>` : ""}
+    ${live && s.status !== "cancelling" && s.seats <= FREE ? `<p class="note" style="margin-top:12px">Up to ${FREE} team members is now free. Cancel this subscription and nothing more is taken: when what you've paid for ends, you carry on free.</p>` : ""}
     <div class="actions">
       ${live && s.status !== "cancelling" && s.status !== "paused" ? btn("seats", "Change team members") : ""}
       ${live && s.status === "active" && !s.canUndoSwitch ? btn("plan", s.plan === "monthly" ? "Switch to yearly" : "Switch to monthly") : ""}
@@ -373,19 +396,19 @@ function subPanel(s, act) {
   const close = `<button type="button" data-close="${esc(s.licenceId)}">Not now</button>`;
   switch (act) {
     case "seats": return `<div class="row">
-        <div><label for="seats-${esc(s.licenceId)}">Team members (at least 5)</label>
-        <input id="seats-${esc(s.licenceId)}" type="number" min="5" max="10000" step="1" value="${s.seats}"></div>
+        <div><label for="seats-${esc(s.licenceId)}">Team members (at least ${FREE + 1})</label>
+        <input id="seats-${esc(s.licenceId)}" type="number" min="${FREE + 1}" max="10000" step="1" value="${Math.max(FREE + 1, s.seats)}"></div>
         <div>${go("Change team members")} ${close}</div></div>
         <p class="muted" id="seatsNote-${esc(s.licenceId)}" style="margin:10px 0 0"></p>`;
     case "plan": return s.plan === "monthly"
       ? `<p>The yearly plan is ${money(price("yearly", s.seats))} a year for ${s.seats} team members (2 months free). It starts today: what's left of this month is taken off, and the rest is charged now.</p><p>${go("Switch to yearly")} ${close}</p>`
       : `<p>Your year is already paid for, so you stay yearly until it ends${s.nextPayment ? ` on ${esc(s.nextPayment)}` : ""}. Then it's ${money(price("monthly", s.seats))} a month. You can undo this until then.</p><p>${go("Switch to monthly when the year ends")} ${close}</p>`;
-    case "pause": return `<p>Pause payments for a while, for example over a quiet season. ZonoSoft HR keeps working until the end of the month you've paid for, then it's read-only (your data is kept) until payments start again.</p>
+    case "pause": return `<p>Pause payments for a while, for example over a quiet season. ZonoSoft HR keeps working until the end of the month you've paid for, then it carries on free with up to ${FREE} team members (your data is kept) until payments start again.</p>
         <div class="row"><div><label for="months-${esc(s.licenceId)}">Pause for</label>
         <select id="months-${esc(s.licenceId)}"><option value="1">1 month</option><option value="2">2 months</option><option value="3">3 months</option><option value="0">Until I resume it</option></select></div>
         <div>${go("Pause payments")} ${close}</div></div>`;
     case "resume": return `<p>Payments start again from your next payment date, and ZonoSoft HR carries on working.</p><p>${go("Resume payments")} ${close}</p>`;
-    case "cancel": return `<p>No more payments will be taken. The licence works until${s.nextPayment ? ` ${esc(s.nextPayment)}` : " the end of what you've paid for"}, then ZonoSoft HR is read-only. You can keep the subscription any time before then.${s.plan === "monthly" ? " If it's just for a while, pausing may suit you better." : ""}</p><p>${go("Cancel subscription", "danger")} ${close}</p>`;
+    case "cancel": return `<p>No more payments will be taken. The licence works until${s.nextPayment ? ` ${esc(s.nextPayment)}` : " the end of what you've paid for"}, then it carries on free with up to ${FREE} team members. You can keep the subscription any time before then.${s.plan === "monthly" ? " If it's just for a while, pausing may suit you better." : ""}</p><p>${go("Cancel subscription", "danger")} ${close}</p>`;
     case "keep": return `<p>Carry on as before: payments continue on the usual date.</p><p>${go("Keep subscription")} ${close}</p>`;
     case "undo-switch": return `<p>Stay on the yearly plan at ${money(price("yearly", s.seats))} a year. Nothing is charged now.</p><p>${go("Stay on yearly")} ${close}</p>`;
   }
@@ -394,7 +417,7 @@ function subPanel(s, act) {
 
 function seatsNote(s) {
   const n = parseInt($("seats-" + s.licenceId).value, 10) || 0, note = $("seatsNote-" + s.licenceId);
-  if (n < 5) { note.textContent = "A licence includes at least 5 team members."; return; }
+  if (n <= FREE) { note.textContent = `Up to ${FREE} team members is free. To go down to ${FREE} or fewer, cancel this subscription: when what you've paid for ends, you carry on free.`; return; }
   const amount = money(price(s.plan, n));
   note.textContent = n > s.seats
     ? `${amount} a ${per(s.plan)} from now. The extra ${n - s.seats} are added straight away, and the difference for the rest of this ${per(s.plan)} is charged now.`

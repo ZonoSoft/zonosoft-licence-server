@@ -16,7 +16,6 @@ public sealed class LicenceService(LicenceStore store, TokenSigner signer, TimeP
 {
     /// <summary>How long a token works without reaching the server (the apps refresh weekly).</summary>
     public const int TokenDays = 35;
-    public const int IncludedTeamMembers = 5;
 
     /// <summary>A demo key's token only lasts this long, so a demo needs the internet each time the app opens.</summary>
     public static readonly TimeSpan DemoTokenLife = TimeSpan.FromHours(12);
@@ -38,9 +37,11 @@ public sealed class LicenceService(LicenceStore store, TokenSigner signer, TimeP
     public static string? CleanNonce(string? nonce) =>
         nonce is { Length: >= 16 and <= 64 } n && n.All(char.IsAsciiLetterOrDigit) ? n : null;
 
-    public string Token(Licence l, string installId, string businessName, string? nonce = null, string? appVersion = null)
+    public string Token(Licence stored, string installId, string businessName, string? nonce = null, string? appVersion = null)
     {
         var now = clock.GetUtcNow().UtcDateTime;
+        // A paid plan or trial that has ended carries on as the free plan (up to 10 team members)
+        var l = CustomerService.Effective(stored, UkToday(now));
         var status = l.Status != "active" ? l.Status
             : l.Expires is { } e && UkToday(now) > e ? "expired"
             : "active";
