@@ -169,11 +169,11 @@
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const day = s => s ? new Date(s).toLocaleDateString("en-GB", { day:"numeric", month:"long", year:"numeric" }) : "";
-// The price: the first 10 team members are free; then £2 a month (£20 a year) each up to 50, then £1.50 (£15) each
+// The price: the first 10 team members are free; then £4 a month (£40 a year) each up to 50, then £2 (£20) each
 const FREE = 10;
 const priceOf = (plan, seats) => {
   const extra = Math.max(0, seats - FREE), standard = Math.min(extra, 50 - FREE), volume = extra - standard;
-  return plan === "yearly" ? 20 * standard + 15 * volume : 2 * standard + 1.5 * volume;
+  return plan === "yearly" ? 40 * standard + 20 * volume : 4 * standard + 2 * volume;
 };
 const money = n => "£" + Number(n).toFixed(Number(n) % 1 ? 2 : 0);
 const planName = p => ({ monthly:"Monthly", yearly:"Yearly", lifetime:"Lifetime", trial:"Extended trial", demo:"Free trial", free:"Free" })[p] || p;
@@ -278,7 +278,7 @@ async function load() {
     ${payButton(l)}
   `).join("<hr>") : (me.canFree ? `<section class="trial">
       <h3 style="margin:0 0 6px">Free for up to ${FREE} team members</h3>
-      <p>Every feature, on all your devices, for good. No card needed. Add more team members whenever you need them: £2 a month for each one above ${FREE}.</p>
+      <p>Every feature, on all your devices, for good. No card needed. Add more team members whenever you need them: £4 a month for each one above ${FREE}.</p>
       <label class="agree"><input type="checkbox" id="freeOk">
         <span>It's for my business (not for me as a consumer) and I agree to the <a href="/terms" target="_blank" rel="noopener">terms</a>.</span></label>
       <p><button class="primary" type="button" id="startFree">Get my free licence</button></p>
@@ -301,7 +301,7 @@ async function load() {
     const price = () => {
       const seats = Math.max(FREE + 1, parseInt($("bSeats").value || "11", 10) || 11), yearly = $("bPlan").value === "yearly";
       $("bPrice").textContent = `${money(priceOf(yearly ? "yearly" : "monthly", seats))} a ${yearly ? "year" : "month"} for ${seats} team members ` +
-        `(the first ${FREE} are free; then ${yearly ? "£20 a year" : "£2 a month"} each up to 50, and ${yearly ? "£15 a year" : "£1.50 a month"} each after that).`;
+        `(the first ${FREE} are free; then ${yearly ? "£40 a year" : "£4 a month"} each up to 50, and ${yearly ? "£20 a year" : "£2 a month"} each after that).`;
     };
     $("bPlan").onchange = price; $("bSeats").oninput = price; price();
     $("buyForm").onsubmit = e => {

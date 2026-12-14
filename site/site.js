@@ -13,7 +13,7 @@
     nav.addEventListener("click", e => { if (e.target.closest("a")) { nav.classList.remove("open"); toggle.setAttribute("aria-expanded", "false"); toggle.textContent = "Menu"; } });
   }
 
-  // Price calculator: the first 10 team members free, then +£2/month or +£20/year each up to 50, then £1.50 or £15
+  // Price calculator: the first 10 team members free, then +£4/month or +£40/year each up to 50, then £2 or £20
   const calc = $("#calc");
   if (calc) {
     let seats = 10;
@@ -21,14 +21,14 @@
       const yearly = calc.querySelector("input[name=plan]:checked").value === "yearly";
       const extra = Math.max(0, seats - 10);
       const standard = Math.min(extra, 40), volume = extra - standard;
-      const total = yearly ? 20 * standard + 15 * volume : 2 * standard + 1.5 * volume;
+      const total = yearly ? 40 * standard + 20 * volume : 4 * standard + 2 * volume;
       $("#seats").textContent = seats;
       $("#total").innerHTML = total === 0 ? `Free <small>for good</small>`
         : `£${Number.isInteger(total) ? total : total.toFixed(2)} <small>a ${yearly ? "year" : "month"}</small>`;
       $("#totalNote").textContent = extra === 0
-        ? `Up to 10 team members is free. Each one above 10 is £${yearly ? "20 a year" : "2 a month"}, and ${yearly ? "£15" : "£1.50"} after 50.`
-        : volume === 0 ? `10 free + ${extra} at £${yearly ? "20 a year" : "2 a month"} each.`
-        : `10 free + 40 at £${yearly ? "20" : "2"} + ${volume} at ${yearly ? "£15" : "£1.50"} each (a ${yearly ? "year" : "month"}).`;
+        ? `Up to 10 team members is free. Each one above 10 is £${yearly ? "40 a year" : "4 a month"}, and ${yearly ? "£20" : "£2"} after 50.`
+        : volume === 0 ? `10 free + ${extra} at £${yearly ? "40 a year" : "4 a month"} each.`
+        : `10 free + 40 at £${yearly ? "40" : "4"} + ${volume} at ${yearly ? "£20" : "£2"} each (a ${yearly ? "year" : "month"}).`;
       calc.querySelector("[data-step='-1']").disabled = seats <= 1;
     };
     calc.addEventListener("click", e => {

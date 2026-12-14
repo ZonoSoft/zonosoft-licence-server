@@ -39,13 +39,13 @@ public sealed class CustomerService(CustomerStore customers, LicenceStore licenc
     /// <summary>Older code's name for the fewest team members a licence is made for.</summary>
     public const int IncludedTeamMembers = 1;
 
-    /// <summary>Team members after the first 50 cost less (£1.50 a month or £15 a year each, from 2 December 2026).</summary>
+    /// <summary>Team members after the first 50 cost less (£2 a month or £20 a year each).</summary>
     public const int VolumeFrom = 50;
     public const int TrialDays = 30;
     public const int TrialTeamMembers = 50;
 
     /// <summary>
-    /// The price: the first 10 team members are free; then £2 a month (£20 a year) each up to 50, then £1.50 (£15) each.
+    /// The price: the first 10 team members are free; then £4 a month (£40 a year) each up to 50, then £2 (£20) each (from 14 December 2026).
     /// There's no base fee.
     /// </summary>
     public static decimal Price(string plan, int seats)
@@ -55,8 +55,8 @@ public sealed class CustomerService(CustomerStore customers, LicenceStore licenc
         var volume = extra - standard;
         return plan switch
         {
-            "yearly" => 20m * standard + 15m * volume,
-            "monthly" => 2m * standard + 1.5m * volume,
+            "yearly" => 40m * standard + 20m * volume,
+            "monthly" => 4m * standard + 2m * volume,
             _ => 0m
         };
     }
